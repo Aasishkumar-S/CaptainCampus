@@ -1,10 +1,10 @@
 {
   "rules": {
-    "liveLocations": {
-      ".read": "auth != null",
-      ".write": false
-    },
     ".read": false,
-    ".write": false
+    ".write": false,
+    "privateMobileTracking": {
+      ".read": false,
+      ".write": false
+    }
   }
 }

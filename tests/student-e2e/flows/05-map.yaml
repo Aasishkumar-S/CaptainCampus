@@ -1,0 +1,18 @@
+appId: com.captaincampus.student
+name: Selected bus with stale and unavailable telemetry
+---
+- runFlow: ../steps/home.yaml
+- scrollUntilVisible:
+    element: "(?s)^MAESTRO-STALE.*"
+- tapOn: "(?s)^MAESTRO-STALE.*"
+- assertVisible: "Live Map"
+- extendedWaitUntil:
+    visible: "MAESTRO-STALE: stale GPS.*"
+    timeout: 15000
+- tapOn: '(?s)^Home\nTab 1 of 5$'
+- scrollUntilVisible:
+    element: "(?s)^MAESTRO-NO-GPS.*"
+- tapOn: "(?s)^MAESTRO-NO-GPS.*"
+- extendedWaitUntil:
+    visible: "MAESTRO-NO-GPS: location unavailable"
+    timeout: 15000

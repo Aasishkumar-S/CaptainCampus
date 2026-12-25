@@ -12,3 +12,5 @@ export * from './types/gpsDevice';
 export * from './constants';
 export * from './api/requests';
 export * from './api/responses';
+export * from './types/settings';
+export * from './types/operationalReport';

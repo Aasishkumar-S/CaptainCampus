@@ -1,13 +1,15 @@
+import { mergeMobileLocations } from '../services/driverTracking';
 import { Router, Request, Response } from 'express';
 import { db, rtdb } from '../config/firebase';
 import { verifyFirebaseToken } from '../middleware/auth';
 import { asyncHandler, AppError } from '../middleware/errorHandler';
 import { successResponse } from '../utils/responseHelpers';
 import { haversineDistanceM } from '../utils/haversine';
+import { getTransitSettings } from './settings';
+import { allowedSimulation, validLocation } from '../utils/transitLocations';
 import {
   COLLECTIONS,
   RTDB_PATHS,
-  GPS_STALE_THRESHOLD_MS,
   Route,
   Trip,
   Bus,
@@ -28,11 +30,11 @@ router.get(
   asyncHandler(async (req: Request, res: Response) => {
     const { stopId, routeId } = req.query;
 
-    if (!stopId || typeof stopId !== 'string') {
+    if (typeof stopId !== 'string' || !stopId.trim() || stopId.includes('/') || stopId.length > 256) {
       throw new AppError('Query parameter "stopId" is required', 400, 'MISSING_PARAM_STOP_ID');
     }
 
-    if (!routeId || typeof routeId !== 'string') {
+    if (typeof routeId !== 'string' || !routeId.trim() || routeId.includes('/') || routeId.length > 256) {
       throw new AppError('Query parameter "routeId" is required', 400, 'MISSING_PARAM_ROUTE_ID');
     }
 
@@ -45,11 +47,9 @@ router.get(
     }
 
     const route = routeSnap.data() as Route;
-    const stopSequence = route.stopSequence || [];
-
-    if (stopSequence.length === 0) {
-      return res.json(successResponse([], 'Route has no stop sequence defined'));
-    }
+    const stopSequence = [...(route.stopSequence ?? [])].sort((a, b) => a.sequence - b.sequence);
+    const targetStop = await db.collection(COLLECTIONS.STOPS).doc(stopId).get();
+    if (!targetStop.exists) throw new AppError('Stop not found', 404, 'STOP_NOT_FOUND');
 
     // 3. Find stopId in route.stopSequence, get its sequence number
     const targetStopEntry = stopSequence.find((entry) => entry.stopId === stopId);
@@ -90,6 +90,7 @@ router.get(
     });
 
     const now = Date.now();
+    const [{ staleGpsThresholdSeconds }, simulation] = await Promise.all([getTransitSettings(), allowedSimulation()]);
     const etaResults: ETAResult[] = [];
 
     // 5. For each active trip
@@ -100,18 +101,18 @@ router.get(
       const busNumber = busData?.busNumber || 'Unknown';
 
       // 5b. Get live location from RTDB
-      let liveLoc: LiveLocation | null = null;
-      try {
-        const rtdbSnap = await rtdb.ref(RTDB_PATHS.BUS_LOCATION(trip.busId)).once('value');
-        if (rtdbSnap.exists()) {
-          liveLoc = rtdbSnap.val() as LiveLocation;
-        }
-      } catch (err) {
-        console.warn(`[ETA] Failed to fetch RTDB location for bus ${trip.busId}:`, err);
-      }
+      const rtdbSnap = await rtdb.ref(RTDB_PATHS.BUS_LOCATION(trip.busId)).once('value');
+      const recorded = (await mergeMobileLocations({ [trip.busId]: rtdbSnap.val() }, [busSnap]))[trip.busId];
+      const liveLoc = validLocation(recorded, now) && recorded.tripId === trip.tripId &&
+        (recorded.source !== 'simulator' || simulation) ? recorded : undefined;
 
       // 5c. If no live location
-      if (!liveLoc || !liveLoc.latitude || !liveLoc.longitude) {
+      const isStale = !!liveLoc && now - liveLoc.timestamp > staleGpsThresholdSeconds * 1000;
+      const isSimulated = liveLoc?.source === 'simulator';
+      const duration = route.estimatedDuration;
+      if (!liveLoc || isStale || !duration || !Number.isFinite(duration) || duration <= 0
+          || stopSequence.some(({ stopId }) => !Number.isFinite(stopsMap[stopId]?.latitude)
+            || !Number.isFinite(stopsMap[stopId]?.longitude))) {
         etaResults.push({
           stopId,
           busId: trip.busId,
@@ -122,19 +123,18 @@ router.get(
           estimatedArrivalTime: null,
           isLiveEstimate: false,
           lastLocationUpdate: liveLoc?.timestamp || 0,
-          isStale: true,
+          isStale,
           confidence: 'unavailable',
-          source: 'timetable',
+          source: 'unavailable',
+          telemetryStatus: isStale ? 'stale' : liveLoc ? 'fresh' : 'unavailable',
+          isSimulated,
         });
         continue;
       }
 
-      // 5d. Check staleness vs GPS_STALE_THRESHOLD_MS
-      const isStale = now - (liveLoc.timestamp || 0) > GPS_STALE_THRESHOLD_MS;
-
       // 5e. Find which route segment the bus is on: compare bus lat/lng to each stop
       // Sort sequence ascending by sequence
-      const sortedSequence = [...stopSequence].sort((a, b) => a.sequence - b.sequence);
+      const sortedSequence = stopSequence;
 
       let closestStopIndex = 0;
       let minDistance = Infinity;
@@ -192,8 +192,7 @@ router.get(
 
       // 5g & 5h. Calculate etaMinutes
       const totalSegments = Math.max(1, sortedSequence.length - 1);
-      const estimatedTotalDuration = route.estimatedDuration || 30; // Default to 30 mins if not set
-      const avgTimePerSegment = estimatedTotalDuration / totalSegments;
+      const avgTimePerSegment = duration / totalSegments;
 
       const remainingSegments = targetSeq - estimatedCurrentSegment;
       let etaMinutes = Math.ceil(remainingSegments * avgTimePerSegment);
@@ -207,9 +206,7 @@ router.get(
       const estimatedArrivalTime = new Date(arrivalTimeMs).toISOString();
 
       let confidence: 'high' | 'medium' | 'low' | 'unavailable' = 'high';
-      if (isStale) {
-        confidence = 'low';
-      } else if (liveLoc.accuracy && liveLoc.accuracy > 50) {
+      if (liveLoc.accuracy && liveLoc.accuracy > 50) {
         confidence = 'medium';
       }
 
@@ -226,12 +223,14 @@ router.get(
         isStale,
         confidence,
         source: 'calculated',
+        telemetryStatus: 'fresh',
+        isSimulated,
       });
     }
 
     // 6. Return array of ETAResult sorted by etaMinutes ascending (null values at the end)
     etaResults.sort((a, b) => {
-      if (a.etaMinutes === null) return 1;
+      if (a.etaMinutes === null) return b.etaMinutes === null ? 0 : 1;
       if (b.etaMinutes === null) return -1;
       return a.etaMinutes - b.etaMinutes;
     });

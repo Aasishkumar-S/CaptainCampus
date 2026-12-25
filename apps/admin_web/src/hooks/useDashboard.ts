@@ -1,53 +1,25 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiClient } from '@/lib/api';
-import type { ApiResponse } from '@captain-campus/shared_types';
+import type { Announcement, ApiResponse, AuditLog, FleetSnapshot, OperationalReport } from '@captain-campus/shared_types';
 
-export interface AuditLogEntry {
-  id?: string;
-  logId?: string;
-  action: string;
-  userId?: string;
-  userName?: string;
-  userEmail?: string;
-  details?: Record<string, unknown> | string;
-  timestamp: string | number;
-}
-
-export interface AnnouncementEntry {
-  id?: string;
-  announcementId?: string;
-  title: string;
-  message?: string;
-  priority?: 'low' | 'medium' | 'high' | 'urgent';
-  createdAt?: string;
-  channels?: string[];
-}
-
-export interface DashboardStats {
-  totalBuses: number;
-  activeBuses: number;
-  inactiveBuses: number;
-  maintenanceBuses: number;
-  totalDrivers: number;
+interface DashboardStats {
+  fleet: FleetSnapshot;
+  weeklyTrips: OperationalReport['byDate'];
+  weeklyPeriod: OperationalReport['period'];
   activeDrivers: number;
-  totalRoutes: number;
-  activeRoutes: number;
-  activeTrips: number;
-  scheduledTrips: number;
-  delayedTrips: number;
-  gpsDevicesTotal: number;
-  gpsDevicesOnline: number;
-  gpsDevicesStale: number;
-  totalStops: number;
-  recentAuditLogs: AuditLogEntry[];
-  recentAnnouncements: AnnouncementEntry[];
+  recentAuditLogs: Array<Pick<AuditLog, 'logId' | 'action' | 'timestamp'>>;
+  recentAnnouncements: Array<Pick<Announcement, 'announcementId' | 'title' | 'severity'>>;
   generatedAt: string;
 }
 
 export function useDashboard() {
   return useQuery({
     queryKey: ['dashboard'],
-    queryFn: () => apiClient.get<ApiResponse<DashboardStats>>('/admin/dashboard').then((r) => r.data),
+    queryFn: async () => {
+      const { data } = await apiClient.get<ApiResponse<DashboardStats>>('/admin/dashboard');
+      if (!data?.fleet || !Array.isArray(data.weeklyTrips)) throw new Error('The operations snapshot is unavailable.');
+      return data;
+    },
     refetchInterval: 30_000,
     staleTime: 25_000,
   });

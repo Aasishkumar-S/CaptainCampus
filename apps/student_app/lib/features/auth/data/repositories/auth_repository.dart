@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import '../../../../staging.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/user_model.dart';
@@ -24,8 +25,41 @@ class AuthRepository {
 
   Stream<User?> get authStateChanges => _firebaseAuth.authStateChanges();
 
+  Future<void> sendPasswordReset(String email) =>
+      _firebaseAuth.sendPasswordResetEmail(email: email);
+
+  Future<void> verifyResumedSession() async {
+    final user = _firebaseAuth.currentUser;
+    if (user == null) return;
+    try {
+      await user.getIdToken(true);
+    } on FirebaseAuthException catch (error) {
+      const invalid = {
+        'user-disabled',
+        'user-not-found',
+        'user-token-expired',
+        'invalid-user-token',
+      };
+      if (invalid.contains(error.code) &&
+          _firebaseAuth.currentUser?.uid == user.uid) {
+        await _firebaseAuth.signOut();
+      }
+      // A network failure does not invalidate the Firebase session.
+    }
+  }
+
   Future<String?> getIdToken() async {
     return await _firebaseAuth.currentUser?.getIdToken();
+  }
+
+  Future<String> getIdTokenForUser(String uid) async {
+    final user = currentUser;
+    if (user?.uid != uid) throw StateError('Student session changed');
+    final token = await user!.getIdToken();
+    if (token == null || currentUser?.uid != uid) {
+      throw StateError('Student session changed');
+    }
+    return token;
   }
 
   Future<UserCredential> signInWithEmailPassword(
@@ -42,6 +76,7 @@ class AuthRepository {
     String email,
     String password,
   ) async {
+    if (staging) throw StateError('Staging accounts must be provisioned by an administrator.');
     return await _firebaseAuth.createUserWithEmailAndPassword(
       email: email.trim(),
       password: password,
@@ -69,9 +104,9 @@ class AuthRepository {
     );
 
     await _firestore.collection('users').doc(uid).set(
-          userModel.toJson(),
-          SetOptions(merge: true),
-        );
+      {...userModel.toJson(), 'status': 'active'},
+      SetOptions(merge: true),
+    );
   }
 
   Future<UserModel?> getUserProfile(String uid) async {
@@ -84,23 +119,5 @@ class AuthRepository {
       // Return null or propagate if needed
     }
     return null;
-  }
-
-  Future<void> updateFcmToken(String uid, String token) async {
-    try {
-      await _firestore.collection('users').doc(uid).update({
-        'fcmToken': token,
-        'updatedAt': DateTime.now().toIso8601String(),
-      });
-    } catch (_) {
-      // Ignore token update failures in silent background runs
-    }
-  }
-
-  Future<void> updatePreferredStop(String uid, String stopId) async {
-    await _firestore.collection('users').doc(uid).update({
-      'preferredStopId': stopId,
-      'updatedAt': DateTime.now().toIso8601String(),
-    });
   }
 }

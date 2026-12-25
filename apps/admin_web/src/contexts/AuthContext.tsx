@@ -1,157 +1,129 @@
-import React, { createContext, useContext, useEffect, useState, useMemo } from 'react';
+﻿import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
-  User as FirebaseUser,
-  onAuthStateChanged,
-  signInWithEmailAndPassword,
-  signOut as firebaseSignOut,
+  browserLocalPersistence, browserSessionPersistence, onIdTokenChanged, setPersistence,
+  signInWithEmailAndPassword, signOut as firebaseSignOut, type User as FirebaseUser,
 } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
-import { auth, db } from '../lib/firebase';
+import { doc, getDocFromServer } from 'firebase/firestore';
+import { useQueryClient } from '@tanstack/react-query';
 import type { UserProfile } from '@captain-campus/shared_types';
+import { auth, db } from '../lib/firebase';
+import { adminProfile, classifySessionError, signInMessage, type SessionStatus } from '../lib/adminSession';
 
 export interface AuthContextValue {
   user: FirebaseUser | null;
   userProfile: UserProfile | null;
+  status: SessionStatus;
   isLoading: boolean;
   isAdmin: boolean;
-  signIn: (email: string, password: string) => Promise<void>;
+  signIn: (email: string, password: string, remember: boolean) => Promise<void>;
   signOut: () => Promise<void>;
+  retry: () => Promise<void>;
   error: string | null;
 }
 
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
-export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const queryClient = useQueryClient();
   const [user, setUser] = useState<FirebaseUser | null>(null);
-  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [userProfile, setProfile] = useState<UserProfile | null>(null);
+  const [status, setStatus] = useState<SessionStatus>('loading');
   const [error, setError] = useState<string | null>(null);
+  const generation = useRef(0);
+  const checkedUid = useRef<string | null>(null);
 
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      setIsLoading(true);
-      setError(null);
+  const verify = useCallback(async (current: FirebaseUser | null) => {
+    const check = ++generation.current;
+    const changedUser = checkedUid.current !== (current?.uid ?? null);
+    if (changedUser) {
+      queryClient.clear();
+      checkedUid.current = current?.uid ?? null;
+    }
+    setUser(current);
+    setProfile(null);
+    setError(null);
+    setStatus(current ? 'loading' : 'signed-out');
+    if (!current) return;
 
-      if (!firebaseUser) {
-        setUser(null);
-        setUserProfile(null);
-        setIsLoading(false);
+    try {
+      if (changedUser) await current.getIdToken(true);
+      if (check !== generation.current) return;
+      const snapshot = await getDocFromServer(doc(db, 'users', current.uid));
+      if (check !== generation.current) return;
+      const profile = adminProfile(current, snapshot.data());
+      if (!profile) {
+        queryClient.clear();
+        setStatus('unauthorized');
+        setError('This account does not have active admin access.');
         return;
       }
+      setProfile(profile);
+      setStatus('authorized');
+    } catch (failure) {
+      if (check !== generation.current) return;
+      const result = classifySessionError(failure);
+      if (result.status === 'unauthorized') queryClient.clear();
+      setStatus(result.status);
+      setError(result.message);
+    }
+  }, [queryClient]);
 
-      try {
-        const userDocRef = doc(db, 'users', firebaseUser.uid);
-        const userDocSnap = await getDoc(userDocRef);
-
-        if (userDocSnap.exists()) {
-          const data = userDocSnap.data() as Partial<UserProfile>;
-          const role = data.role;
-
-          if (role !== 'admin' && role !== 'super_admin') {
-            await firebaseSignOut(auth);
-            setUser(null);
-            setUserProfile(null);
-            setError('Not authorized as admin. Access restricted.');
-            setIsLoading(false);
-            return;
-          }
-
-          const profile: UserProfile = {
-            userId: firebaseUser.uid,
-            name: data.name || firebaseUser.displayName || 'Admin User',
-            email: firebaseUser.email || '',
-            role: role,
-            studentId: data.studentId,
-            preferredStopId: data.preferredStopId,
-            preferredRouteId: data.preferredRouteId,
-            photoUrl: data.photoUrl || firebaseUser.photoURL || undefined,
-            notificationPreferences: data.notificationPreferences,
-          };
-
-          setUser(firebaseUser);
-          setUserProfile(profile);
-        } else {
-          // If running in development / emulator without initialized user document, allow fallback if custom claims or dev email
-          console.warn(`User document for ${firebaseUser.uid} not found in Firestore /users collection.`);
-          // If we fail finding the profile, sign out with authorization error
-          await firebaseSignOut(auth);
-          setUser(null);
-          setUserProfile(null);
-          setError('User profile not found. Access denied.');
-        }
-      } catch (err) {
-        console.error('Error fetching admin user profile:', err);
-        setError('Failed to load user profile');
-        setUser(null);
-        setUserProfile(null);
-      } finally {
-        setIsLoading(false);
-      }
-    });
-
-    return () => unsubscribe();
-  }, []);
-
-  const signIn = async (email: string, password: string): Promise<void> => {
-    setIsLoading(true);
+  const retry = useCallback(async () => {
+    const current = auth.currentUser;
+    if (!current) return verify(null);
+    const check = ++generation.current;
+    setProfile(null);
+    setStatus('loading');
     setError(null);
     try {
+      await current.getIdToken(true);
+      if (auth.currentUser?.uid === current.uid && generation.current === check) await verify(current);
+    } catch (failure) {
+      if (check !== generation.current || auth.currentUser?.uid !== current.uid) return;
+      const result = classifySessionError(failure);
+      if (result.status === 'unauthorized') queryClient.clear();
+      setStatus(result.status);
+      setError(result.message);
+    }
+  }, [queryClient, verify]);
+
+  useEffect(() => {
+    const unsubscribe = onIdTokenChanged(auth, (current) => void verify(current));
+    const reconnect = () => { if (auth.currentUser) void retry(); };
+    window.addEventListener('online', reconnect);
+    return () => {
+      generation.current++;
+      unsubscribe();
+      window.removeEventListener('online', reconnect);
+    };
+  }, [retry, verify]);
+
+  const signIn = async (email: string, password: string, remember: boolean) => {
+    setError(null);
+    try {
+      await setPersistence(auth, remember ? browserLocalPersistence : browserSessionPersistence);
       await signInWithEmailAndPassword(auth, email, password);
-      // onAuthStateChanged will handle profile retrieval and validation
-    } catch (err: unknown) {
-      setIsLoading(false);
-      const authError = err as { code?: string; message?: string };
-      let message = 'Failed to sign in. Please check your credentials.';
-      if (authError.code === 'auth/user-not-found' || authError.code === 'auth/wrong-password' || authError.code === 'auth/invalid-credential') {
-        message = 'Invalid email or password.';
-      } else if (authError.code === 'auth/too-many-requests') {
-        message = 'Too many failed login attempts. Please try again later.';
-      } else if (authError.message) {
-        message = authError.message;
-      }
+    } catch (failure) {
+      const message = signInMessage(failure);
+      setStatus('signed-out');
       setError(message);
       throw new Error(message);
     }
   };
 
-  const signOut = async (): Promise<void> => {
-    setIsLoading(true);
-    try {
-      await firebaseSignOut(auth);
-      setUser(null);
-      setUserProfile(null);
-      setError(null);
-    } catch (err) {
-      console.error('Sign out error:', err);
-    } finally {
-      setIsLoading(false);
-    }
+  const signOut = async () => {
+    await firebaseSignOut(auth);
+    await verify(null);
   };
 
-  const isAdmin = useMemo(() => {
-    return userProfile?.role === 'admin' || userProfile?.role === 'super_admin';
-  }, [userProfile]);
+  return <AuthContext.Provider value={{
+    user, userProfile, status, isLoading: status === 'loading', isAdmin: status === 'authorized',
+    error, signIn, signOut, retry,
+  }}>{children}</AuthContext.Provider>;
+}
 
-  const value = useMemo<AuthContextValue>(
-    () => ({
-      user,
-      userProfile,
-      isLoading,
-      isAdmin,
-      signIn,
-      signOut,
-      error,
-    }),
-    [user, userProfile, isLoading, isAdmin, error]
-  );
-
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
-};
-
-export const useAuth = (): AuthContextValue => {
+export function useAuth(): AuthContextValue {
   const context = useContext(AuthContext);
-  if (!context) {
-    throw new Error('useAuth must be used within an AuthProvider');
-  }
+  if (!context) throw new Error('useAuth must be used within an AuthProvider');
   return context;
-};
+}

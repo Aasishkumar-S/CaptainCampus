@@ -1,0 +1,56 @@
+appId: com.captaincampus.student
+name: Stop search, favorites, preferred boarding and KRCT exclusion
+---
+- runFlow: ../steps/home.yaml
+- tapOn: '(?s)^My Stops\nTab 3 of 5$'
+- tapOn: "Search stops"
+- inputText: "zz"
+- hideKeyboard
+- assertVisible: "No matching stops."
+- tapOn: "^zz$"
+- eraseText: 2
+- inputText: "Lib"
+- hideKeyboard
+- assertVisible: "Synthetic Library"
+- assertNotVisible: "Synthetic Origin"
+- runFlow:
+    when:
+      visible: "Remove favorite"
+    commands:
+      - tapOn: "Remove favorite"
+- tapOn: "Add favorite"
+- assertVisible: "Remove favorite"
+- tapOn: "Favorites only"
+- assertVisible: "Synthetic Library"
+- tapOn:
+    text: "Synthetic Library"
+    below: "Favorites only"
+- tapOn: "Set as Preferred Stop"
+- assertVisible: "Your preferred boarding stop"
+- tapOn: "Clear preferred stop"
+- assertVisible: "Set as Preferred Stop"
+- pressKey: Back
+- tapOn: "Favorites only"
+- tapOn:
+    text: "^Lib$"
+    above: "Favorites only"
+- eraseText: 3
+- inputText: "Camp"
+- hideKeyboard
+- tapOn:
+    text: "Synthetic Campus"
+    below: "Favorites only"
+- assertVisible: "This stop is not eligible for boarding."
+- assertNotVisible: "Set as Preferred Stop"
+- pressKey: Back
+- tapOn:
+    text: "^Camp$"
+    above: "Favorites only"
+- eraseText: 4
+- inputText: "Orig"
+- hideKeyboard
+- tapOn:
+    text: "Synthetic Origin"
+    below: "Favorites only"
+- tapOn: "Set as Preferred Stop"
+- assertVisible: "Your preferred boarding stop"

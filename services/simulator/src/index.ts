@@ -1,7 +1,8 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
-import { BusAgent } from './simulator/BusAgent';
+import { BusAgent, BusAgentConfig } from './simulator/BusAgent';
+import { GpsPublisher } from './simulator/GpsPublisher';
 import { ROUTE_R1, ROUTE_R2, ROUTE_R3 } from './data/routeData';
 
 // Create 4 BusAgents matching seed data:
@@ -10,40 +11,47 @@ import { ROUTE_R1, ROUTE_R2, ROUTE_R3 } from './data/routeData';
 // CC-03: Route R2, start stop 0, normal
 // CC-04: Route R3, start stop 0, delayed (demo delay scenario)
 
-const agents: BusAgent[] = [
-  new BusAgent({
+const configs: BusAgentConfig[] = [
+  {
     busId: 'bus-cc-01',
     busNumber: 'CC-01',
     deviceId: 'SIM-DEVICE-01',
     route: ROUTE_R1,
     startStopIndex: 0,
     scenario: 'normal',
-  }),
-  new BusAgent({
+  },
+  {
     busId: 'bus-cc-02',
     busNumber: 'CC-02',
     deviceId: 'SIM-DEVICE-02',
     route: ROUTE_R1,
     startStopIndex: 4,
     scenario: 'normal',
-  }),
-  new BusAgent({
+  },
+  {
     busId: 'bus-cc-03',
     busNumber: 'CC-03',
     deviceId: 'SIM-DEVICE-03',
     route: ROUTE_R2,
     startStopIndex: 0,
     scenario: 'normal',
-  }),
-  new BusAgent({
+  },
+  {
     busId: 'bus-cc-04',
     busNumber: 'CC-04',
     deviceId: 'SIM-DEVICE-04',
     route: ROUTE_R3,
     startStopIndex: 0,
     scenario: 'delayed',
-  }),
+  },
 ];
+
+const apiUrl = process.env.BACKEND_API_URL || 'http://127.0.0.1:4010/api/v1';
+const agents = configs.flatMap((config) => {
+  const token = process.env[config.deviceId.replaceAll('-', '_') + '_TOKEN'];
+  return token ? [new BusAgent(config, new GpsPublisher(apiUrl, token))] : [];
+});
+if (!agents.length) throw new Error('Configure at least one individually provisioned simulator device.');
 
 // Start all agents
 agents.forEach((agent) => agent.start());
@@ -51,7 +59,8 @@ agents.forEach((agent) => agent.start());
 // Scenario rotation every 5 minutes:
 // CC-04 alternates delayed <-> normal
 const scenarioInterval = setInterval(() => {
-  const cc04 = agents[3];
+  const cc04 = agents.find((agent) => agent.getConfig().deviceId === 'SIM-DEVICE-04');
+  if (!cc04) return;
   const nextScenario = cc04.getScenario() === 'delayed' ? 'normal' : 'delayed';
   console.log(`\n[Scenario Rotation] Toggling CC-04 to ${nextScenario.toUpperCase()}`);
   cc04.setScenario(nextScenario);
@@ -59,7 +68,8 @@ const scenarioInterval = setInterval(() => {
 
 // Signal loss simulation every 8 minutes for CC-02 (persists for 30 seconds)
 const signalLossInterval = setInterval(() => {
-  const cc02 = agents[1];
+  const cc02 = agents.find((agent) => agent.getConfig().deviceId === 'SIM-DEVICE-02');
+  if (!cc02) return;
   console.log(`\n[Scenario Simulation] Simulating signal loss for CC-02 for 30 seconds...`);
   cc02.setScenario('signal_loss');
 

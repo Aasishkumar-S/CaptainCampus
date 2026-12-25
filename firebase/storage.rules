@@ -29,7 +29,7 @@ service firebase.storage {
 
     // User profile photos: user can only read/write their own image within limits
     match /users/{userId}/profile/{fileName} {
-      allow read: if isAuthenticated();
+      allow read: if isOwner(userId);
       allow write: if isOwner(userId) && isImage() && isValidImageSize();
       allow delete: if isOwner(userId);
     }

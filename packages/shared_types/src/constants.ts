@@ -1,5 +1,6 @@
 // Stale location threshold: if GPS update is older than this, mark as stale
 export const GPS_STALE_THRESHOLD_MS = 3 * 60 * 1000; // 3 minutes
+export const ARRIVAL_REMINDER_MINUTES = 5;
 
 // How long to wait for same-stop bus before suggesting alternatives
 export const MISSED_BUS_WAIT_WINDOW_MINUTES = 15;

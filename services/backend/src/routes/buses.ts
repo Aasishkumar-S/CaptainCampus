@@ -1,20 +1,19 @@
 import { Router, Request, Response } from 'express';
-import { db, rtdb } from '../config/firebase';
+import { db } from '../config/firebase';
+import { locationViewerLimiter } from '../middleware/rateLimiter';
 import { verifyFirebaseToken } from '../middleware/auth';
-import { requireAdmin } from '../middleware/rbac';
+import { isAdminCatalog, requireAdmin, requireCatalogAccess } from '../middleware/rbac';
 import { asyncHandler, AppError } from '../middleware/errorHandler';
 import { successResponse } from '../utils/responseHelpers';
 import { writeAuditLog } from '../utils/auditLogger';
 import { createBusSchema, updateBusSchema } from '../validation/busSchemas';
 import {
   COLLECTIONS,
-  RTDB_PATHS,
-  GPS_STALE_THRESHOLD_MS,
   Bus,
-  LiveLocation,
-  LiveLocationWithStatus,
 } from '@captain-campus/shared_types';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'node:crypto';
+import { getTransitLocations } from '../utils/transitLocations';
+import { documentId } from './boarding';
 
 const router = Router();
 
@@ -26,51 +25,20 @@ const router = Router();
 router.get(
   '/',
   verifyFirebaseToken,
+  requireCatalogAccess,
   asyncHandler(async (req: Request, res: Response) => {
-    const busesSnap = await db
-      .collection(COLLECTIONS.BUSES)
-      .where('status', 'in', ['active', 'maintenance'])
-      .get();
-
-    const buses: Bus[] = [];
-    busesSnap.forEach((doc) => {
-      buses.push(doc.data() as Bus);
-    });
-
-    // Optionally fetch live locations snapshot from RTDB
-    let liveLocationsMap: Record<string, LiveLocation> = {};
-    try {
-      const rtdbSnap = await rtdb.ref(RTDB_PATHS.LIVE_LOCATIONS).once('value');
-      if (rtdbSnap.exists()) {
-        liveLocationsMap = rtdbSnap.val() || {};
-      }
-    } catch (err) {
-      console.warn('Failed to fetch RTDB live locations snapshot:', err);
+    const collection = db.collection(COLLECTIONS.BUSES);
+    if (isAdminCatalog(req)) {
+      const registry = await collection.get();
+      return res.json(successResponse(registry.docs.map((doc) => ({ ...doc.data(), busId: doc.id }))));
     }
-
-    const now = Date.now();
-    const result: (Bus & { liveLocation?: LiveLocationWithStatus })[] = buses.map((bus) => {
-      const loc = liveLocationsMap[bus.busId];
-      let liveLocation: LiveLocationWithStatus | undefined = undefined;
-
-      if (loc) {
-        const isStale = now - (loc.timestamp || 0) > GPS_STALE_THRESHOLD_MS;
-        liveLocation = {
-          ...loc,
-          isStale,
-          staleSinceMs: isStale ? now - (loc.timestamp || 0) : undefined,
-          busNumber: bus.busNumber,
-          routeId: bus.currentRouteId,
-        };
-      }
-
-      return {
-        ...bus,
-        liveLocation,
-      } as Bus & { liveLocation?: LiveLocationWithStatus };
-    });
-
-    res.json(successResponse(result));
+    const [buses, locations] = await Promise.all([
+      collection.where('status', 'in', ['active', 'delayed', 'maintenance']).get(),
+      req.query.includeLocations === 'false' ? undefined : getTransitLocations().catch(() => undefined),
+    ]);
+    res.json(successResponse(buses.docs.map((doc) => ({
+      ...doc.data(), busId: doc.id, liveLocation: locations?.[doc.id],
+    }))));
   })
 );
 
@@ -101,27 +69,11 @@ router.get(
 router.get(
   '/:busId/location',
   verifyFirebaseToken,
+  locationViewerLimiter,
   asyncHandler(async (req: Request, res: Response) => {
-    const { busId } = req.params;
-
-    const locSnap = await rtdb.ref(RTDB_PATHS.BUS_LOCATION(busId)).once('value');
-    if (!locSnap.exists()) {
-      return res.json(
-        successResponse(null, `No live location telemetry currently available for bus ${busId}`)
-      );
-    }
-
-    const rawLoc = locSnap.val() as LiveLocation;
-    const now = Date.now();
-    const isStale = now - (rawLoc.timestamp || 0) > GPS_STALE_THRESHOLD_MS;
-
-    const liveLocation: LiveLocationWithStatus = {
-      ...rawLoc,
-      isStale,
-      staleSinceMs: isStale ? now - (rawLoc.timestamp || 0) : undefined,
-    };
-
-    res.json(successResponse(liveLocation));
+    const busId = documentId.parse(req.params.busId);
+    const locations = await getTransitLocations(busId);
+    res.set('Cache-Control', 'no-store').json(successResponse(locations[busId] ?? null));
   })
 );
 
@@ -151,14 +103,15 @@ router.post(
       );
     }
 
-    const busId = uuidv4();
+    const busId = randomUUID();
     const now = new Date().toISOString();
 
-   const newBus: Bus = {
+   const newBus: Bus & { trackingSource: 'unconfigured' } = {
   busId,
   busNumber: validatedData.busNumber,
   registrationNumber: validatedData.registrationNumber.toUpperCase(),
   capacity: validatedData.capacity,
+  trackingSource: 'unconfigured',
 
   ...(validatedData.driverId != null && {
     driverId: validatedData.driverId,
@@ -173,9 +126,9 @@ router.post(
   }),
 
   status: validatedData.status,
-  make: validatedData.make,
-  model: validatedData.model,
-  year: validatedData.year,
+  ...(validatedData.make !== undefined && { make: validatedData.make }),
+  ...(validatedData.model !== undefined && { model: validatedData.model }),
+  ...(validatedData.year !== undefined && { year: validatedData.year }),
   createdAt: now,
   updatedAt: now,
 };
@@ -265,7 +218,19 @@ router.patch(
 
   updatedAt: new Date().toISOString(),
 };
-    await busRef.update(updates);
+    await db.runTransaction(async tx => {
+      const current = await tx.get(busRef);
+      if (!current.exists) throw new AppError('Bus not found.', 404, 'BUS_NOT_FOUND');
+      const protectedFields = ['driverId', 'gpsDeviceId', 'currentRouteId', 'currentTripId', 'status'];
+      if (['mobile_gps', 'esp32'].includes(current.get('trackingSource')) && current.get('currentTripId') &&
+          protectedFields.some(key => key in updates && updates[key as keyof typeof updates] !== current.get(key))) {
+        throw new AppError('End the active tracked trip first.', 409, 'ACTIVE_TRIP');
+      }
+      if (['mobile_gps', 'esp32'].includes(current.get('trackingSource')) && 'currentTripId' in updates && updates.currentTripId !== current.get('currentTripId')) {
+        throw new AppError('Use trip lifecycle controls.', 409, 'INVALID_TRIP_STATUS');
+      }
+      tx.update(busRef, updates);
+    });
 
     const updatedDoc = (await busRef.get()).data() as Bus;
 
@@ -308,7 +273,11 @@ router.delete(
       updatedAt: new Date().toISOString(),
     };
 
-    await busRef.update(updates);
+    await db.runTransaction(async tx => {
+      const current = await tx.get(busRef);
+      if (['mobile_gps', 'esp32'].includes(current.get('trackingSource')) && current.get('currentTripId')) throw new AppError('End the active tracked trip first.', 409, 'ACTIVE_TRIP');
+      tx.update(busRef, updates);
+    });
 
     await writeAuditLog({
       actorId: req.user!.uid,

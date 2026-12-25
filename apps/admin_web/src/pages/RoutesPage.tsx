@@ -7,14 +7,14 @@ import {
   Search,
   ChevronDown,
   ChevronRight,
-  MapPin,
-  X,
   Loader2,
   AlertCircle,
   CheckCircle,
 } from 'lucide-react';
-import type { Route, RouteDirection, RouteStatus, Stop } from '@captain-campus/shared_types';
-import { useRoutes, useCreateRoute, useUpdateRoute, useDeactivateRoute } from '@/hooks/useRoutes';
+import type { Route, RouteDirection, RouteStatus, RouteSummary, Stop } from '@captain-campus/shared_types';
+import { useQueryClient } from '@tanstack/react-query';
+import { routeDetailQuery, useRoute, useRouteRegistry, useCreateRoute, useUpdateRoute, useDeactivateRoute } from '@/hooks/useRoutes';
+import { orderedRouteStops, serializeRouteStops } from '@/lib/routeStops';
 import { useStops } from '@/hooks/useStops';
 import { useBuses, useUpdateBus } from '@/hooks/useBuses';
 import { useToast } from '@/components/ui/Toast';
@@ -24,6 +24,7 @@ import { StatCard } from '@/components/ui/StatCard';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import { FormDialog } from '@/components/ui/FormDialog';
 
 const PRESET_COLORS = [
   '#4f46e5', // indigo
@@ -71,9 +72,7 @@ const RouteFormModal: React.FC<RouteFormModalProps> = ({
       setColor(route.color || PRESET_COLORS[0]);
       setStatus(route.status || 'active');
       setSelectedStopIds(
-        [...(route.stopSequence || [])]
-          .sort((a, b) => a.sequence - b.sequence)
-          .map((entry) => entry.stopId)
+        orderedRouteStops(route).map((entry) => entry.stopId)
       );
     } else {
       setRouteCode('');
@@ -93,6 +92,7 @@ const RouteFormModal: React.FC<RouteFormModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isLoading) return;
     setFormError(null);
 
     const trimmedCode = routeCode.trim().toUpperCase();
@@ -106,32 +106,17 @@ const RouteFormModal: React.FC<RouteFormModalProps> = ({
       setFormError('Route Name is required.');
       return;
     }
-    if (selectedStopIds.length < 2) {
-      setFormError('Select at least two stops for this route.');
-      return;
-    }
-
-    const stopSequence = selectedStopIds.map((stopId, index) => ({
-      stopId,
-      sequence: index + 1,
-      isPickup: true,
-      isDropoff: true,
-    }));
-
-    const payload: Partial<Route> = {
-      routeCode: trimmedCode,
-      routeName: trimmedName,
-      direction,
-      description: description.trim() || undefined,
-      color,
-      status,
-      stopSequence,
-      operatingDays: route?.operatingDays || ['MON', 'TUE', 'WED', 'THU', 'FRI'],
-      originStopId: selectedStopIds[0],
-      destinationStopId: selectedStopIds[selectedStopIds.length - 1],
-    };
-
     try {
+      const payload: Partial<Route> = {
+        routeCode: trimmedCode,
+        routeName: trimmedName,
+        direction,
+        description: description.trim(),
+        color,
+        status,
+        ...(!route ? { operatingDays: ['MON', 'TUE', 'WED', 'THU', 'FRI'] } : {}),
+        ...serializeRouteStops(selectedStopIds, new Set(stops.map((stop) => stop.stopId)), route?.stopSequence),
+      };
       if (isEdit && route) {
         await updateMutation.mutateAsync({ routeId: route.routeId, data: payload });
       } else {
@@ -146,33 +131,12 @@ const RouteFormModal: React.FC<RouteFormModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 overflow-y-auto animate-fadeIn">
-      <div
-        className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm transition-opacity"
-        onClick={!isLoading ? onClose : undefined}
-      />
-      <div className="relative bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-800 z-10 animate-scaleUp">
-        <div className="flex items-center justify-between pb-4 border-b border-slate-100 dark:border-slate-800">
-          <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-            {isEdit ? `Edit Route: ${route?.routeName}` : 'Add New Route'}
-          </h3>
-          <button
-            onClick={onClose}
-            disabled={isLoading}
-            className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 rounded-lg"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        {formError && (
-          <div className="mt-4 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900/60 flex items-start gap-2.5 text-xs text-rose-700 dark:text-rose-300">
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{formError}</span>
-          </div>
-        )}
-
-        <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+    <FormDialog title={isEdit ? 'Edit Route' : 'Create Route'} onClose={onClose} busy={isLoading}>
+      <form onSubmit={handleSubmit} className="flex min-h-0 flex-col">
+        <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4">
+          {formError && <p role="alert" className="flex gap-2 rounded-lg bg-rose-50 p-3 text-sm text-rose-700 dark:bg-rose-950 dark:text-rose-200">
+            <AlertCircle className="h-4 w-4 shrink-0" />{formError}
+          </p>}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
@@ -245,7 +209,7 @@ const RouteFormModal: React.FC<RouteFormModalProps> = ({
             ) : (
               <div className="space-y-2">
                 <div className="max-h-40 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-700 divide-y divide-slate-100 dark:divide-slate-800">
-                  {stops.filter((stop) => stop.status === 'active' || stop.status === 'temporary').map((stop) => {
+                  {stops.filter((stop) => stop.status === 'active' || stop.status === 'temporary' || selectedStopIds.includes(stop.stopId)).map((stop) => {
                     const checked = selectedStopIds.includes(stop.stopId);
                     return (
                       <label key={stop.stopId} className="flex items-center gap-2.5 px-3 py-2 text-sm cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/70">
@@ -276,7 +240,8 @@ const RouteFormModal: React.FC<RouteFormModalProps> = ({
                         return (
                           <div key={stopId} className="flex items-center gap-2 text-xs">
                             <span className="w-5 h-5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 flex items-center justify-center font-bold">{index + 1}</span>
-                            <span className="flex-1 text-slate-700 dark:text-slate-200">{stop?.name || stopId}</span>
+                            <span className="flex-1 text-slate-700 dark:text-slate-200">{stop?.name || 'Missing stop'}</span>
+                            {!stop && <button type="button" onClick={() => setSelectedStopIds((ids) => ids.filter((id) => id !== stopId))}>Remove</button>}
                             <button type="button" disabled={index === 0} onClick={() => setSelectedStopIds((current) => { const next = [...current]; [next[index - 1], next[index]] = [next[index], next[index - 1]]; return next; })} className="px-2 py-1 rounded bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 disabled:opacity-30" aria-label="Move stop up">↑</button>
                             <button type="button" disabled={index === selectedStopIds.length - 1} onClick={() => setSelectedStopIds((current) => { const next = [...current]; [next[index + 1], next[index]] = [next[index], next[index + 1]]; return next; })} className="px-2 py-1 rounded bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 disabled:opacity-30" aria-label="Move stop down">↓</button>
                           </div>
@@ -324,7 +289,8 @@ const RouteFormModal: React.FC<RouteFormModalProps> = ({
             </select>
           </div>
 
-          <div className="mt-6 flex items-center justify-end gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
+          </div>
+          <div className="flex shrink-0 items-center justify-end gap-3 border-t border-slate-100 px-5 py-3 dark:border-slate-800">
             <button
               type="button"
               onClick={onClose}
@@ -342,16 +308,34 @@ const RouteFormModal: React.FC<RouteFormModalProps> = ({
               {isEdit ? 'Save Changes' : 'Create Route'}
             </button>
           </div>
-        </form>
-      </div>
-    </div>
+      </form>
+    </FormDialog>
   );
 };
 
+function RouteStopDetails({ routeId, stopMap }: { routeId: string; stopMap: Map<string, Stop> }) {
+  const { data, isPending, error, refetch } = useRoute(routeId);
+  if (isPending) return <p role="status" className="text-sm">Loading stops?</p>;
+  if (error) return <div className="flex items-center gap-3"><p role="alert">{error.message}</p>
+    <Button onClick={() => void refetch()}>Retry</Button></div>;
+  const ordered = data ? orderedRouteStops(data) : [];
+  if (!ordered.length) return <p className="text-sm">No stops configured for this route.</p>;
+  return <ol aria-label="Stop sequence" className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+    {ordered.map((entry) => (
+      <li key={entry.stopId} className="rounded-lg border border-slate-200 bg-white p-2 text-sm dark:border-slate-700 dark:bg-slate-800">
+        {entry.sequence}. {stopMap.get(entry.stopId)?.name ?? 'Missing stop'}
+        {entry.scheduledOffset !== undefined && <span className="block text-xs text-slate-500">+{entry.scheduledOffset} min</span>}
+      </li>
+    ))}
+  </ol>;
+}
+
 export const RoutesPage: React.FC = () => {
-const { data: routes = [], isLoading, refetch } = useRoutes();
-const { data: stops = [] } = useStops();
-const { data: buses = [] } = useBuses();
+  const { data: routes = [], isLoading, error, refetch } = useRouteRegistry();
+  const stopQuery = useStops();
+  const { data: stops = [] } = stopQuery;
+  const { data: buses = [], error: busError } = useBuses();
+  const queryClient = useQueryClient();
 
 const deactivateMutation = useDeactivateRoute();
 const updateBusMutation = useUpdateBus();
@@ -362,9 +346,10 @@ const updateBusMutation = useUpdateBus();
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [selectedRoute, setSelectedRoute] = useState<Route | null>(null);
+  const [loadingRouteId, setLoadingRouteId] = useState<string | null>(null);
 
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
-  const [routeToDeactivate, setRouteToDeactivate] = useState<Route | null>(null);
+  const [routeToDeactivate, setRouteToDeactivate] = useState<RouteSummary | null>(null);
 
   const stopMap = useMemo(() => new Map(stops.map((s) => [s.stopId, s])), [stops]);
 
@@ -383,8 +368,7 @@ const updateBusMutation = useUpdateBus();
     return routes.filter(
       (r) =>
         r.routeCode.toLowerCase().includes(q) ||
-        r.routeName.toLowerCase().includes(q) ||
-        (r.description && r.description.toLowerCase().includes(q))
+        r.routeName.toLowerCase().includes(q)
     );
   }, [routes, searchQuery]);
 
@@ -405,12 +389,25 @@ const updateBusMutation = useUpdateBus();
     setIsModalOpen(true);
   };
 
-  const handleEdit = (route: Route) => {
-    setSelectedRoute(route);
-    setIsModalOpen(true);
+  const handleEdit = async (route: RouteSummary) => {
+    if (loadingRouteId) return;
+    setLoadingRouteId(route.routeId);
+    try {
+      const [detail, stopResult] = await Promise.all([
+        queryClient.fetchQuery({ ...routeDetailQuery(route.routeId), staleTime: 0 }),
+        stopQuery.refetch({ throwOnError: true }),
+      ]);
+      if (!stopResult.data) throw new Error('Could not load the stop catalog.');
+      setSelectedRoute(detail);
+      setIsModalOpen(true);
+    } catch (failure) {
+      showError(failure instanceof Error ? failure.message : 'Could not load route details.');
+    } finally {
+      setLoadingRouteId(null);
+    }
   };
 
-  const handlePromptDeactivate = (route: Route) => {
+  const handlePromptDeactivate = (route: RouteSummary) => {
     setRouteToDeactivate(route);
     setIsConfirmOpen(true);
   };
@@ -428,7 +425,7 @@ const updateBusMutation = useUpdateBus();
     }
   };
 
-  const handleAssignBus = async (route: Route, busId: string) => {
+  const handleAssignBus = async (route: RouteSummary, busId: string) => {
   if (!busId) return;
 
   try {
@@ -490,6 +487,7 @@ const updateBusMutation = useUpdateBus();
           variant="primary"
           leftIcon={<Plus className="w-4 h-4" />}
           onClick={handleOpenAdd}
+          disabled={stopQuery.isPending || !!stopQuery.error || loadingRouteId !== null}
         >
           Add Route
         </Button>
@@ -545,6 +543,9 @@ const updateBusMutation = useUpdateBus();
       </div>
 
       {/* Routes Table */}
+      {(stopQuery.error || busError) && <p role="alert" className="text-sm text-rose-600">
+        {stopQuery.error?.message ?? busError?.message}
+      </p>}
       <div className="bg-white dark:bg-slate-800/90 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
@@ -561,7 +562,12 @@ const updateBusMutation = useUpdateBus();
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
-              {isLoading ? (
+              {error && routes.length === 0 ? (
+                <tr><td colSpan={8} className="p-6">
+                  <p role="alert">{error.message}</p>
+                  <Button onClick={() => void refetch()}>Retry</Button>
+                </td></tr>
+              ) : isLoading ? (
                 Array.from({ length: 5 }).map((_, idx) => (
                   <tr key={idx} className="animate-pulse">
                     <td className="py-4 px-4"><Skeleton className="h-4 w-4" /></td>
@@ -586,7 +592,7 @@ const updateBusMutation = useUpdateBus();
               ) : (
                 filteredRoutes.map((route) => {
                   const isExpanded = expandedRouteIds.has(route.routeId);
-                  const stopCount = route.stopSequence?.length || 0;
+                  const stopCount = route.stopCount;
 
                   return (
                     <React.Fragment key={route.routeId}>
@@ -607,20 +613,11 @@ const updateBusMutation = useUpdateBus();
                         </td>
                         <td className="py-4 px-4 font-mono font-bold text-slate-900 dark:text-white">
                           <div className="flex items-center gap-2">
-                            <span
-                              className="w-3 h-3 rounded-full shrink-0"
-                              style={{ backgroundColor: route.color || '#4f46e5' }}
-                            />
                             <span>{route.routeCode}</span>
                           </div>
                         </td>
                         <td className="py-4 px-4 font-medium text-slate-900 dark:text-white">
                           <div>{route.routeName}</div>
-                          {route.description && (
-                            <div className="text-xs text-slate-400 font-normal truncate max-w-xs">
-                              {route.description}
-                            </div>
-                          )}
                         </td>
                         <td className="py-4 px-4">
                           {getDirectionBadge(route.direction)}
@@ -631,9 +628,6 @@ const updateBusMutation = useUpdateBus();
                         <td className="py-4 px-4">
                           {getStatusBadge(route.status)}
                         </td>
-                        <td className="py-4 px-4">
-  {getStatusBadge(route.status)}
-</td>
 
 <td className="py-4 px-4">
   {(() => {
@@ -670,16 +664,18 @@ const updateBusMutation = useUpdateBus();
   })()}
 </td>
 
-<td className="py-4 px-4 text-right"></td>
                         <td className="py-4 px-3 text-center w-28">
                           <div className="flex items-center justify-end gap-1.5">
                             <button
                               type="button"
                               onClick={() => handleEdit(route)}
+                              disabled={loadingRouteId !== null}
                               className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 dark:text-slate-400 dark:hover:text-indigo-400 transition-colors"
                               title="Edit Route"
                             >
-                              <Pencil className="w-4 h-4" />
+                              {loadingRouteId === route.routeId
+                                ? <Loader2 role="status" aria-label="Loading route details" className="h-4 w-4 animate-spin" />
+                                : <Pencil className="w-4 h-4" />}
                             </button>
                             <button
                               type="button"
@@ -697,45 +693,7 @@ const updateBusMutation = useUpdateBus();
                       {isExpanded && (
                         <tr className="bg-slate-50/60 dark:bg-slate-900/40">
                           <td colSpan={8} className="p-4 pl-12 border-b border-slate-100 dark:border-slate-800">
-                            <div className="space-y-2">
-                              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                                <MapPin className="w-3.5 h-3.5 text-indigo-500" />
-                                Stop Sequence ({stopCount})
-                              </h4>
-                              {stopCount === 0 ? (
-                                <p className="text-xs text-slate-400 italic">
-                                  No stops configured for this route yet.
-                                </p>
-                              ) : (
-                                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2 pt-1">
-                                  {[...route.stopSequence]
-                                    .sort((a, b) => a.sequence - b.sequence)
-                                    .map((entry) => {
-                                      const stop = stopMap.get(entry.stopId);
-                                      return (
-                                        <div
-                                          key={entry.stopId}
-                                          className="flex items-center gap-2 p-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200/80 dark:border-slate-700/80 text-xs shadow-2xs"
-                                        >
-                                          <div className="w-5 h-5 rounded-full bg-indigo-100 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 font-bold flex items-center justify-center text-[10px] shrink-0">
-                                            {entry.sequence}
-                                          </div>
-                                          <div className="min-w-0 flex-1">
-                                            <div className="font-semibold text-slate-800 dark:text-slate-200 truncate">
-                                              {stop?.name || `Stop: ${entry.stopId}`}
-                                            </div>
-                                            {entry.scheduledOffset !== undefined && (
-                                              <div className="text-[10px] text-slate-400">
-                                                +{entry.scheduledOffset} mins
-                                              </div>
-                                            )}
-                                          </div>
-                                        </div>
-                                      );
-                                    })}
-                                </div>
-                              )}
-                            </div>
+                            <RouteStopDetails routeId={route.routeId} stopMap={stopMap} />
                           </td>
                         </tr>
                       )}

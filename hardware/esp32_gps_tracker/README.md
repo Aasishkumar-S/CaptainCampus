@@ -30,7 +30,7 @@ GPIO 17 (UART2 TX)    ----->  RX (Optional)
 
 Status LEDs:
 GPIO 2 (Built-in)     ----->  Blue LED (GPS Lock Active)
-GPIO 4                ----->  Green LED (HTTP Telemetry OK)
+GPIO 4                ----->  Green LED (HTTPS Telemetry OK)
 GPIO 5                ----->  Red LED (Error / No Network)
 ```
 
@@ -46,28 +46,22 @@ GPIO 5                ----->  Red LED (Error / No Network)
 3. Install required libraries from Library Manager:
    - **TinyGPS++** by Mikal Hart
    - **ArduinoJson** (v6 or v7) by Benoît Blanchon
-4. Open [`esp32_gps_tracker.ino`](file:///c:/Users/HP/Desktop/new%201/captain-campus/hardware/esp32_gps_tracker/esp32_gps_tracker.ino).
-5. Configure your variables:
-   ```cpp
-   const char* WIFI_SSID     = "CAMPUS_BUS_WIFI";
-   const char* SERVER_URL    = "http://your-backend-ip:4000/api/v1/telemetry/location";
-   const char* DEVICE_SECRET = "YOUR_CONFIGURED_GPS_DEVICE_SECRET";
-   const char* BUS_ID        = "bus-cc-01";
-   const char* DEVICE_ID     = "ESP32-GPS-UNIT-01";
-   ```
-6. Select Board: **DOIT ESP32 DEVKIT V1**, Baud: **115200**, and click **Upload**.
+4. Open [esp32_gps_tracker.ino](esp32_gps_tracker.ino).
+5. Copy gps_tracker_config.example.h to the ignored gps_tracker_config.h. Provision a unique GPS device through the admin registry and assign it to the intended bus. Set the private Wi-Fi settings, device token, device and bus IDs, trusted root CA in PEM format, and the approved NTP host. Configure an HTTPS telemetry URL whose DNS name matches the server certificate.
+6. Select Board: **DOIT ESP32 DEVKIT V1**, Baud: **115200**, and click **Upload**. Keep the private header and compiled firmware containing credentials out of version control and shared artifacts.
 
+The tracker waits for a synchronized UTC clock before sending. It fails closed on missing credentials, HTTP URLs, and invalid server certificates. Deploy the appropriate trust anchor before a certificate authority change. Provision credentials with device flash protection where available.
 ---
 
 ## 4. Telemetry Payload Format
 
-The device transmits authenticated telemetry via HTTP POST:
+The device transmits authenticated telemetry via HTTPS POST:
 
 ```http
 POST /api/v1/telemetry/location HTTP/1.1
-Host: campus-transport.edu:4000
+Host: tracker.example.test
 Content-Type: application/json
-X-Device-Token: change_this_to_a_long_random_secret_in_production
+X-Device-Token: <one-time-provisioned-device-token>
 X-Device-Id: ESP32-GPS-UNIT-01
 
 {
@@ -79,8 +73,8 @@ X-Device-Id: ESP32-GPS-UNIT-01
   "heading": 85.0,
   "accuracy": 4.5,
   "source": "esp32",
-  "timestamp": 1729312000000
+  "timestamp": 1797292800000
 }
 ```
 
-The backend ingests this event, updates Firebase Realtime Database at `/liveLocations/{busId}`, and pushes notifications to students awaiting that route.
+The backend ingests this event into Firebase Realtime Database. Student and admin apps read projected fleet positions through the authenticated API. Automatic approaching-bus notifications remain pending.

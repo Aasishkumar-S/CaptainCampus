@@ -44,3 +44,10 @@ export const requireSuperAdmin = requireRole('super_admin');
  * Convenience middleware requiring student role
  */
 export const requireStudent = requireRole('student');
+
+export const isAdminCatalog = (req: Request): boolean => req.baseUrl.split('/').includes('admin');
+
+export function requireCatalogAccess(req: Request, res: Response, next: NextFunction) {
+  if (isAdminCatalog(req)) return requireAdmin(req, res, next);
+  next();
+}

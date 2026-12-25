@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 export const stopSequenceEntrySchema = z.object({
-  stopId: z.string().min(1, 'Stop ID is required'),
+  stopId: z.string().trim().min(1, 'Stop ID is required').max(256).regex(/^[^/]+$/),
   sequence: z.number().int().positive('Sequence must be a positive integer'),
   scheduledOffset: z.number().nonnegative('Scheduled offset must be >= 0 minutes').optional(),
   isPickup: z.boolean().default(true),
@@ -24,7 +24,13 @@ export const createRouteSchema = z.object({
   description: z.string().max(500).optional(),
 });
 
-export const updateRouteSchema = createRouteSchema.partial();
+export const updateRouteSchema = createRouteSchema.partial().extend({
+  status: createRouteSchema.shape.status.removeDefault().optional(),
+  stopSequence: z.array(stopSequenceEntrySchema.extend({
+    isPickup: stopSequenceEntrySchema.shape.isPickup.removeDefault().optional(),
+    isDropoff: stopSequenceEntrySchema.shape.isDropoff.removeDefault().optional(),
+  })).min(2).optional(),
+});
 
 export type StopSequenceEntryInput = z.infer<typeof stopSequenceEntrySchema>;
 export type CreateRouteInput = z.infer<typeof createRouteSchema>;

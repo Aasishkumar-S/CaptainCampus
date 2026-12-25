@@ -27,6 +27,20 @@ export interface NotificationPreferences {
   cancellations: boolean;
   routeChanges: boolean;
   announcements: boolean;
+  pushConsent?: boolean;
+}
+
+export interface StudentDirectoryItem {
+  id: string;
+  name: string | null;
+  email: string | null;
+  studentId: string | null;
+  status: UserStatus | null;
+  preferredStopName: string | null;
+  routeName: string | null;
+  routeCode: string | null;
+  registeredAt: string | null;
+  notificationStatus: 'subscribed' | 'off' | 'no_device';
 }
 
 export interface UserProfile {

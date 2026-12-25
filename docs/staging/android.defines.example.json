@@ -1,0 +1,10 @@
+{
+  "CAPTAIN_CAMPUS_ENV": "staging",
+  "PILOT_API_BASE": "https://captain-campus-staging-api.onrender.com/api/v1",
+  "PILOT_PROJECT": "captain-campus-staging",
+  "PILOT_DATABASE_URL": "https://captain-campus-staging-default-rtdb.asia-southeast1.firebasedatabase.app",
+  "PILOT_PROJECT_NUMBER": "<staging-project-number>",
+  "PILOT_ANDROID_APP_ID": "<separate-for-each-android-registration>",
+  "PILOT_CLIENT_KEY": "<package-restricted-public-client-registration-field>",
+  "PILOT_GPS_ENABLED": "false"
+}

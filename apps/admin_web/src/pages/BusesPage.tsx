@@ -8,13 +8,15 @@ import { Button } from '@/components/ui/Button';
 import { BusTable } from '@/components/buses/BusTable';
 import { BusFormModal } from '@/components/buses/BusFormModal';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import { useOpenFromShortcut } from '@/hooks/useOpenFromShortcut';
 
 export const BusesPage: React.FC = () => {
-  const { data: buses = [], isLoading, refetch } = useBuses();
+  const { data: buses = [], isLoading, error, refetch } = useBuses();
   const deactivateMutation = useDeactivateBus();
   const { showSuccess, showError } = useToast();
 
   const [isModalOpen, setIsModalOpen] = useState(false);
+  useOpenFromShortcut(setIsModalOpen);
   const [selectedBus, setSelectedBus] = useState<Bus | null>(null);
 
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
@@ -56,6 +58,12 @@ export const BusesPage: React.FC = () => {
       showError(msg);
     }
   };
+
+  if (error && !buses.length) return <section className="space-y-3">
+    <h2 className="text-xl font-semibold">Could not load buses</h2>
+    <p role="alert" className="text-sm text-rose-600">{error.message}</p>
+    <Button onClick={() => void refetch()}>Retry</Button>
+  </section>;
 
   return (
     <div className="space-y-8 animate-fadeIn pb-12">

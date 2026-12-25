@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState, useMemo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { ref, onValue, off } from 'firebase/database';
-import { rtdb } from '@/lib/firebase';
-import { GPS_STALE_THRESHOLD_MS } from '@captain-campus/shared_types';
-import type { LiveLocation, Route, Stop } from '@captain-campus/shared_types';
+import { useFleetLocations } from '@/hooks/useFleetLocations';
+import { useGoogleMaps } from '@/hooks/useGoogleMaps';
+import { useCampusSettings } from '@/hooks/useTransitSettings';
+import { mapsStatus, mapsStatusText } from '@/lib/googleMaps';
+import type { Route, Stop } from '@captain-campus/shared_types';
 import { useBus } from '@/hooks/useBuses';
 import { useRoute } from '@/hooks/useRoutes';
 import { useDriver } from '@/hooks/useDrivers';
@@ -30,8 +31,6 @@ import {
   MapPin,
   Cpu,
 } from 'lucide-react';
-
-const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 
 const bluePinSvg = `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(`
 <svg xmlns="http://www.w3.org/2000/svg" width="34" height="46" viewBox="0 0 34 46">
@@ -63,9 +62,13 @@ export const BusDetailPage: React.FC = () => {
   const { data: busTrips = [], isLoading: isTripsLoading } = useTrips({ busId });
   const { data: allStops = [] } = useStops();
 
-  const [liveLocation, setLiveLocation] = useState<LiveLocation | null>(null);
-  const [mapReady, setMapReady] = useState(false);
-  const [mapError, setMapError] = useState<string | null>(null);
+  const fleetLocations = useFleetLocations();
+  const liveLocation = fleetLocations.isError || !busId ? undefined : fleetLocations.data?.[busId];
+  const loader = useGoogleMaps();
+  const { data: config, isPending: settingsPending } = useCampusSettings();
+  const [initializationError, setInitializationError] = useState<string | null>(null);
+  const mapError = loader.error ?? initializationError;
+  const position = liveLocation ?? config?.campus;
 
   const mapRef = useRef<HTMLDivElement>(null);
   const mapInstanceRef = useRef<google.maps.Map | null>(null);
@@ -73,93 +76,33 @@ export const BusDetailPage: React.FC = () => {
   const polylineRef = useRef<google.maps.Polyline | null>(null);
   const stopMarkersRef = useRef<google.maps.Marker[]>([]);
 
-  // 1. Subscribe to RTDB live location for this bus
-  useEffect(() => {
-    if (!busId) return;
-
-    const locRef = ref(rtdb, `liveLocations/${busId}`);
-    const unsubscribe = onValue(
-      locRef,
-      (snapshot) => {
-        if (snapshot.exists()) {
-          setLiveLocation(snapshot.val() as LiveLocation);
-        } else {
-          setLiveLocation(null);
-        }
-      },
-      (error) => {
-        console.error('Error listening to bus telemetry:', error);
-      }
-    );
-
-    return () => {
-      off(locRef);
-    };
-  }, [busId]);
-
-  // Compute telemetry staleness
   const telemetryStatus = useMemo(() => {
-    if (!liveLocation) return { label: 'Offline', color: 'neutral' as const, isStale: true };
-    const ageMs = Date.now() - liveLocation.timestamp;
-    if (ageMs > GPS_STALE_THRESHOLD_MS) {
-      return { label: 'Stale (>3m)', color: 'warning' as const, isStale: true };
-    }
-    return { label: 'Live Telemetry', color: 'success' as const, isStale: false };
+    if (!liveLocation) return { label: 'Location unavailable', color: 'neutral' as const, isStale: true };
+    if (liveLocation.isStale) return { label: 'Stale GPS', color: 'warning' as const, isStale: true };
+    return { label: liveLocation.source === 'simulator' ? 'Simulated telemetry' : 'Fresh GPS', color: 'success' as const, isStale: false };
   }, [liveLocation]);
-
-  // 2. Load Google Maps script
-  useEffect(() => {
-    if (!MAPS_API_KEY) {
-      setMapError('MISSING_KEY');
-      return;
-    }
-
-    if (window.google?.maps) {
-      setMapReady(true);
-      return;
-    }
-
-    const scriptId = 'google-maps-script';
-    const existingScript = document.getElementById(scriptId);
-
-    if (existingScript) {
-      existingScript.addEventListener('load', () => setMapReady(true));
-      return;
-    }
-
-    const script = document.createElement('script');
-    script.id = scriptId;
-    script.src = `https://maps.googleapis.com/maps/api/js?key=${MAPS_API_KEY}&libraries=geometry`;
-    script.async = true;
-    script.defer = true;
-    script.onload = () => setMapReady(true);
-    script.onerror = () => setMapError('LOAD_FAILED');
-    document.head.appendChild(script);
-  }, []);
 
   // 3. Initialize Map
   useEffect(() => {
-    if (!mapReady || !mapRef.current || mapInstanceRef.current) return;
-
-    const initialPos = liveLocation
-      ? { lat: liveLocation.latitude, lng: liveLocation.longitude }
-      : { lat: 12.9716, lng: 77.5946 };
-
-    const map = new google.maps.Map(mapRef.current, {
-      center: initialPos,
-      zoom: 15,
-      mapTypeControl: false,
-      streetViewControl: false,
-      fullscreenControl: true,
-      zoomControl: true,
-    });
-
-    mapInstanceRef.current = map;
-  }, [mapReady, liveLocation]);
+    if (!loader.ready || !position || !mapRef.current || mapInstanceRef.current) return;
+    try {
+      mapInstanceRef.current = new google.maps.Map(mapRef.current, {
+        center: { lat: position.latitude, lng: position.longitude },
+        zoom: 15, mapTypeControl: false, streetViewControl: false, fullscreenControl: true, zoomControl: true,
+      });
+    } catch (error) {
+      setInitializationError(mapsStatusText[mapsStatus(error)]);
+    }
+  }, [loader.ready, position]);
 
   // 4. Update Bus Marker on location change
   useEffect(() => {
-    if (!mapInstanceRef.current || !liveLocation) return;
+    if (!mapInstanceRef.current) return;
+    if (!liveLocation) {
+      markerRef.current?.setMap(null);
+      markerRef.current = null;
+      return;
+    }
 
     const pos = { lat: liveLocation.latitude, lng: liveLocation.longitude };
 
@@ -377,7 +320,7 @@ export const BusDetailPage: React.FC = () => {
               </CardTitle>
               {liveLocation && (
                 <span className="text-xs text-slate-500">
-                  Accuracy: &plusmn;{liveLocation.accuracy ? `${Math.round(liveLocation.accuracy)}m` : '5m'}
+                  {liveLocation.accuracy != null ? `Accuracy: ±${Math.round(liveLocation.accuracy)} m` : 'Accuracy unavailable'}
                 </span>
               )}
             </CardHeader>
@@ -395,11 +338,13 @@ export const BusDetailPage: React.FC = () => {
               ) : (
                 <div className="relative h-96 w-full">
                   <div ref={mapRef} className="h-full w-full" />
-                  {!mapReady && (
+                  {mapError ? (
+                    <p role="alert" className="p-4 text-sm text-rose-600">{mapError}</p>
+                  ) : !loader.ready || settingsPending ? (
                     <div className="absolute inset-0 flex items-center justify-center bg-slate-100 dark:bg-slate-800 bg-opacity-75">
                       <LoadingSpinner size="md" />
                     </div>
-                  )}
+                  ) : !position ? <p className="p-4 text-sm">Bus and campus locations are unavailable.</p> : null}
                 </div>
               )}
             </CardContent>

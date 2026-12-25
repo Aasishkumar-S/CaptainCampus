@@ -7,13 +7,16 @@ import { StatCard } from '@/components/ui/StatCard';
 import { Button } from '@/components/ui/Button';
 import { DriverTable } from '@/components/drivers/DriverTable';
 import { DriverFormModal } from '@/components/drivers/DriverFormModal';
+import { DriverAccessDialog } from '@/components/drivers/DriverAccessDialog';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 
 export const DriversPage: React.FC = () => {
-  const { data: drivers = [], isLoading, refetch } = useDrivers();
+  const { data: drivers = [], isLoading, error, refetch } = useDrivers();
   const deactivateMutation = useDeactivateDriver();
   const { showSuccess, showError } = useToast();
 
+  const [managedId, setManagedId] = useState<string | null>(null);
+  const managedDriver = drivers.find(driver => driver.driverId === managedId);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [selectedDriver, setSelectedDriver] = useState<Driver | null>(null);
 
@@ -56,6 +59,12 @@ export const DriversPage: React.FC = () => {
       showError(msg);
     }
   };
+
+  if (error && !drivers.length) return <section className="space-y-3">
+    <h2 className="text-xl font-semibold">Could not load drivers</h2>
+    <p role="alert" className="text-sm text-rose-600">{error.message}</p>
+    <Button onClick={() => void refetch()}>Retry</Button>
+  </section>;
 
   return (
     <div className="space-y-8 animate-fadeIn pb-12">
@@ -116,7 +125,10 @@ export const DriversPage: React.FC = () => {
         isLoading={isLoading}
         onEdit={handleEdit}
         onDeactivate={handlePromptDeactivate}
+        onManage={driver => setManagedId(driver.driverId)}
       />
+
+      {managedDriver && <DriverAccessDialog key={managedDriver.driverId} driver={managedDriver} onClose={() => setManagedId(null)} />}
 
       {/* Driver Form Modal */}
       <DriverFormModal

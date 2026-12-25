@@ -11,6 +11,11 @@ declare global {
         decodedToken: DecodedIdToken;
       };
       deviceId?: string;
+      registeredDeviceBusId?: string;
+      registeredDeviceType?: string;
+      registeredDeviceLastSeenAt?: number;
+      provisionedDevice?: boolean;
+      simulationDevice?: boolean;
     }
   }
 }

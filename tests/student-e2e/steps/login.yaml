@@ -1,0 +1,12 @@
+appId: com.captaincampus.student
+---
+- tapOn: "student@college.edu"
+- inputText: ${STUDENT_EMAIL}
+- hideKeyboard
+- tapOn: "Enter your password"
+- inputText: ${STUDENT_PASSWORD}
+- hideKeyboard
+- tapOn: "Sign In"
+- extendedWaitUntil:
+    visible: "KRCT Campus Shuttles"
+    timeout: 15000

@@ -7,7 +7,6 @@ import { Stop } from '@captain-campus/shared_types';
 import { Route } from '@captain-campus/shared_types';
 import { Bus } from '@captain-campus/shared_types';
 import { Driver } from '@captain-campus/shared_types';
-import { GpsDevice } from '@captain-campus/shared_types';
 import { Trip } from '@captain-campus/shared_types';
 import { Announcement } from '@captain-campus/shared_types';
 
@@ -17,7 +16,6 @@ const COLLECTIONS = [
   'routes',
   'trips',
   'drivers',
-  'gpsDevices',
   'announcements',
 ] as const;
 
@@ -56,6 +54,9 @@ async function clearCollection(collectionName: string): Promise<number> {
  * Main seed function
  */
 async function seed(): Promise<void> {
+  if (!(await db.collection('gpsDevices').limit(1).get()).empty) {
+    throw new Error('Use a fresh demo emulator. Seeding would disrupt provisioned GPS assignments.');
+  }
   const isClearOnly = process.argv.includes('--clear');
   const now = new Date().toISOString();
 
@@ -141,53 +142,6 @@ async function seed(): Promise<void> {
     await commitIfBatchFull();
   }
 
-  // 3. Seed GPS Devices
-  console.log('Seeding 4 GPS devices...');
-  const seededGpsDevices: GpsDevice[] = [
-    {
-      deviceId: 'SIM-DEVICE-01',
-      deviceType: 'simulator',
-      assignedBusId: 'bus-cc-01',
-      status: 'active',
-      description: 'Simulator GPS unit for CC-01',
-      createdAt: now,
-      updatedAt: now,
-    },
-    {
-      deviceId: 'SIM-DEVICE-02',
-      deviceType: 'simulator',
-      assignedBusId: 'bus-cc-02',
-      status: 'active',
-      description: 'Simulator GPS unit for CC-02',
-      createdAt: now,
-      updatedAt: now,
-    },
-    {
-      deviceId: 'SIM-DEVICE-03',
-      deviceType: 'simulator',
-      assignedBusId: 'bus-cc-03',
-      status: 'active',
-      description: 'Simulator GPS unit for CC-03',
-      createdAt: now,
-      updatedAt: now,
-    },
-    {
-      deviceId: 'SIM-DEVICE-04',
-      deviceType: 'simulator',
-      assignedBusId: 'bus-cc-04',
-      status: 'active',
-      description: 'Simulator GPS unit for CC-04',
-      createdAt: now,
-      updatedAt: now,
-    },
-  ];
-
-  for (const dev of seededGpsDevices) {
-    const ref = db.collection('gpsDevices').doc(dev.deviceId);
-    batch.set(ref, dev);
-    await commitIfBatchFull();
-  }
-
   // 4. Seed Drivers
   console.log('Seeding 3 drivers...');
   const seededDrivers: Driver[] = [
@@ -243,7 +197,6 @@ async function seed(): Promise<void> {
       registrationNumber: 'KA01AA0001',
       capacity: 45,
       driverId: 'driver-001',
-      gpsDeviceId: 'SIM-DEVICE-01',
       currentRouteId: 'route-r1',
       currentTripId: 'trip-001',
       status: 'active',
@@ -256,7 +209,6 @@ async function seed(): Promise<void> {
       registrationNumber: 'KA01AA0002',
       capacity: 45,
       driverId: 'driver-002',
-      gpsDeviceId: 'SIM-DEVICE-02',
       currentRouteId: 'route-r1',
       status: 'active',
       createdAt: now,
@@ -268,7 +220,6 @@ async function seed(): Promise<void> {
       registrationNumber: 'KA01AA0003',
       capacity: 40,
       driverId: 'driver-003',
-      gpsDeviceId: 'SIM-DEVICE-03',
       currentRouteId: 'route-r2',
       currentTripId: 'trip-002',
       status: 'active',
@@ -280,7 +231,6 @@ async function seed(): Promise<void> {
       busNumber: 'CC-04',
       registrationNumber: 'KA01AA0004',
       capacity: 35,
-      gpsDeviceId: 'SIM-DEVICE-04',
       currentRouteId: 'route-r3',
       status: 'active',
       createdAt: now,
@@ -358,7 +308,6 @@ async function seed(): Promise<void> {
     { Collection: 'routes', Count: seededRoutes.length, Details: 'R1 (Inbound), R2 (Circular), R3 (Outbound)' },
     { Collection: 'buses', Count: seededBuses.length, Details: 'CC-01, CC-02, CC-03, CC-04' },
     { Collection: 'drivers', Count: seededDrivers.length, Details: 'Rajesh Kumar, Suresh Patel, Mohan Das' },
-    { Collection: 'gpsDevices', Count: seededGpsDevices.length, Details: 'SIM-DEVICE-01 through SIM-DEVICE-04' },
     { Collection: 'trips', Count: seededTrips.length, Details: 'trip-001 (CC-01/R1), trip-002 (CC-03/R2)' },
     { Collection: 'announcements', Count: 1, Details: 'Route R3 Delay Warning' },
   ]);

@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '@/lib/api';
-import type { Driver, ApiResponse } from '@captain-campus/shared_types';
+import type { Driver, ApiResponse, PaginatedResponse } from '@captain-campus/shared_types';
+import { invalidateOperations } from './useOperationalReport';
 
 const DRIVERS_KEY = ['drivers'];
 
@@ -8,10 +9,15 @@ const DRIVERS_KEY = ['drivers'];
 export function useDrivers() {
   return useQuery({
     queryKey: DRIVERS_KEY,
-    queryFn: () =>
-      apiClient
-        .get<ApiResponse<{ items: Driver[] }>>('/admin/drivers')
-        .then((r) => r.data?.items ?? []),
+    queryFn: async () => {
+      const records: Driver[] = [];
+      for (let page = 1; ; page++) {
+        const { data } = await apiClient.get<ApiResponse<PaginatedResponse<Driver>>>(`/admin/drivers?pageSize=100&page=${page}`);
+        if (!data || !Array.isArray(data.items) || data.page !== page) throw new Error('The driver registry is unavailable.');
+        records.push(...data.items);
+        if (!data.hasMore || data.items.length === 0) return records;
+      }
+    },
     staleTime: 30_000,
   });
 }
@@ -29,7 +35,7 @@ export function useCreateDriver() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (data: Partial<Driver>) => apiClient.post<ApiResponse<Driver>>('/admin/drivers', data),
-    onSuccess: () => qc.invalidateQueries({ queryKey: DRIVERS_KEY }),
+    onSuccess: () => invalidateOperations(qc, DRIVERS_KEY),
   });
 }
 
@@ -38,7 +44,7 @@ export function useUpdateDriver() {
   return useMutation({
     mutationFn: ({ driverId, data }: { driverId: string; data: Partial<Driver> }) =>
       apiClient.patch<ApiResponse<Driver>>(`/admin/drivers/${driverId}`, data),
-    onSuccess: () => qc.invalidateQueries({ queryKey: DRIVERS_KEY }),
+    onSuccess: () => invalidateOperations(qc, DRIVERS_KEY),
   });
 }
 
@@ -46,7 +52,7 @@ export function useDeactivateDriver() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (driverId: string) => apiClient.delete<ApiResponse<{ driverId: string }>>(`/admin/drivers/${driverId}`),
-    onSuccess: () => qc.invalidateQueries({ queryKey: DRIVERS_KEY }),
+    onSuccess: () => invalidateOperations(qc, DRIVERS_KEY),
   });
 }
 
@@ -66,7 +72,7 @@ export function useUnassignDriver() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (driverId: string) =>
-      apiClient.post<ApiResponse<Driver>>(`/admin/drivers/${driverId}/unassign`),
+      apiClient.patch<ApiResponse<Driver>>(`/admin/drivers/${driverId}/unassign`),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: DRIVERS_KEY });
       qc.invalidateQueries({ queryKey: ['buses'] });

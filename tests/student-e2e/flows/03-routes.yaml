@@ -1,0 +1,23 @@
+appId: com.captaincampus.student
+name: Dashboard, routes, nested Back and bottom navigation
+---
+- runFlow: ../steps/home.yaml
+- assertVisible: "Preferred boarding stop"
+- assertVisible: "Synthetic Origin"
+- tapOn: "All Routes"
+- assertVisible: "All Routes"
+- tapOn: "(?s).*Synthetic Trip Loop.*"
+- assertVisible: "Route Details"
+- assertVisible: "Stops in travel order"
+- tapOn: "(?s).*Synthetic Origin.*"
+- assertVisible: "Stop Details"
+- pressKey: Back
+- assertVisible: "Route Details"
+- pressKey: Back
+- assertVisible: "All Routes"
+- pressKey: Back
+- assertVisible: "KRCT Campus Shuttles"
+- tapOn: '(?s)^Live Map\nTab 2 of 5$'
+- assertVisible: "Browse routes"
+- pressKey: Back
+- assertVisible: "KRCT Campus Shuttles"

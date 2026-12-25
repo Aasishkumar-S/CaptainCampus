@@ -1,8 +1,29 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
+import '../../staging.dart';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../constants/app_constants.dart';
 import '../../features/auth/data/repositories/auth_repository.dart';
+import '../../features/auth/presentation/providers/auth_provider.dart';
+
+class _StagingClient extends http.BaseClient {
+  _StagingClient(this.client);
+  final http.Client client;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    if (request.url.origin != Uri.parse(stagingApi).origin ||
+        request.url.userInfo.isNotEmpty || !request.url.path.startsWith('/api/v1/')) {
+      throw StateError('Staging API mismatch.');
+    }
+    request.followRedirects = false;
+    return client.send(request);
+  }
+
+  @override
+  void close() => client.close();
+}
 
 class ApiException implements Exception {
   final String message;
@@ -16,36 +37,87 @@ class ApiException implements Exception {
   });
 
   @override
-  String toString() => 'ApiException(statusCode: $statusCode, message: $message, code: $code)';
+  String toString() =>
+      'ApiException(statusCode: $statusCode, message: $message, code: $code)';
 }
 
-final apiClientProvider = Provider<ApiClient>((ref) {
+final apiTransportProvider = Provider<ApiClient>((ref) {
   final authRepository = ref.watch(authRepositoryProvider);
-  return ApiClient(authRepository: authRepository);
+  final client = http.Client();
+  ref.onDispose(client.close);
+  return ApiClient(authRepository: authRepository, client: client);
+});
+
+final apiClientProvider = Provider<ApiClient>((ref) {
+  final uid = ref.watch(authStateProvider.select((state) => state.value?.uid));
+  return ref.watch(apiTransportProvider).forStudent(uid);
 });
 
 class ApiClient {
   final String baseUrl;
   final AuthRepository _authRepository;
   final http.Client _client;
+  final String? _studentUid;
+  final bool _requiresStudent;
 
   ApiClient({
     String? baseUrl,
     required AuthRepository authRepository,
     http.Client? client,
+    String? studentUid,
+    bool requiresStudent = false,
   })  : baseUrl = baseUrl ?? AppConstants.apiBaseUrl,
         _authRepository = authRepository,
-        _client = client ?? http.Client();
+        _client = staging ? _StagingClient(client ?? http.Client()) : client ?? http.Client(),
+        _studentUid = studentUid,
+        _requiresStudent = requiresStudent;
 
-  Future<Map<String, String>> _getHeaders({Map<String, String>? extraHeaders}) async {
+  ApiClient forStudent(String? uid) => ApiClient(
+        baseUrl: baseUrl,
+        authRepository: _authRepository,
+        client: _client,
+        studentUid: uid,
+        requiresStudent: true,
+      );
+
+  bool get viewerSessionActive =>
+      _requiresStudent &&
+      _studentUid != null &&
+      _authRepository.currentUser?.uid == _studentUid;
+
+  Future<String> viewerToken({bool forceRefresh = false}) async {
+    if (!viewerSessionActive) throw StateError('Student session changed');
+    final uid = _studentUid!;
+    final token = forceRefresh
+        ? await _authRepository.currentUser!.getIdToken(true)
+        : await _authRepository.getIdTokenForUser(uid);
+    if (token == null || !viewerSessionActive) {
+      throw StateError('Student session changed');
+    }
+    return token;
+  }
+
+  Future<Map<String, String>> _getHeaders(
+      {Map<String, String>? extraHeaders, bool authenticated = true}) async {
     final headers = <String, String>{
       'Content-Type': 'application/json',
       'Accept': 'application/json',
     };
 
-    final token = await _authRepository.getIdToken();
-    if (token != null && token.isNotEmpty) {
-      headers['Authorization'] = 'Bearer $token';
+    if (authenticated) {
+      final uid = _studentUid;
+      if (_requiresStudent && uid == null) {
+        throw ApiException(
+            message: 'Student session required',
+            statusCode: 401,
+            code: 'UNAUTHORIZED');
+      }
+      final token = uid == null
+          ? await _authRepository.getIdToken()
+          : await _authRepository.getIdTokenForUser(uid);
+      if (token != null && token.isNotEmpty) {
+        headers['Authorization'] = 'Bearer $token';
+      }
     }
 
     if (extraHeaders != null) {
@@ -53,6 +125,12 @@ class ApiClient {
     }
 
     return headers;
+  }
+
+  Future<dynamic> getCampusSupport() async {
+    final response = await _client.get(Uri.parse('$baseUrl/settings/support'),
+        headers: await _getHeaders(authenticated: false));
+    return _handleResponse(response);
   }
 
   Future<dynamic> get(

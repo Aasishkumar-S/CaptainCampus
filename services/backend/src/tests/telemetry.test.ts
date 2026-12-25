@@ -102,6 +102,13 @@ describe('telemetryPayloadSchema', () => {
     }
   });
 
+  it('rejects firmware uptime in place of Unix epoch milliseconds', () => {
+    const result = telemetryPayloadSchema.safeParse({
+      ...getValidPayload(), source: 'esp32', timestamp: 123_456,
+    });
+    expect(result.success).toBe(false);
+  });
+
   it('accepts simulator as source', () => {
     const payload = { ...getValidPayload(), source: 'simulator' as const };
     const result = telemetryPayloadSchema.safeParse(payload);

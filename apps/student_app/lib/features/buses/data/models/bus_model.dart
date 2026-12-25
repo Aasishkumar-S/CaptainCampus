@@ -16,8 +16,8 @@ class BusModel extends Equatable {
     required this.busId,
     required this.busNumber,
     this.registrationNumber,
-    this.capacity = 40,
-    this.status = 'active',
+    this.capacity = 0,
+    this.status = 'unavailable',
     this.currentRouteId,
     this.driverId,
     this.lastLocation,
@@ -27,15 +27,15 @@ class BusModel extends Equatable {
   bool get isActive => status.toLowerCase() == 'active';
   bool get isDelayed => status.toLowerCase() == 'delayed';
   bool get isMaintenance => status.toLowerCase() == 'maintenance';
-  String get displayPlate => registrationNumber ?? 'KA01AA0001';
+  String get displayPlate => registrationNumber ?? 'Registration unavailable';
 
   factory BusModel.fromJson(Map<String, dynamic> json) {
     return BusModel(
       busId: json['busId'] as String? ?? json['id'] as String? ?? '',
       busNumber: json['busNumber'] as String? ?? '',
       registrationNumber: json['registrationNumber'] as String?,
-      capacity: (json['capacity'] as num?)?.toInt() ?? 40,
-      status: json['status'] as String? ?? 'active',
+      capacity: (json['capacity'] as num?)?.toInt() ?? 0,
+      status: json['status'] as String? ?? 'unavailable',
       currentRouteId: json['currentRouteId'] as String?,
       driverId: json['driverId'] as String?,
       lastLocation: json['lastLocation'] != null

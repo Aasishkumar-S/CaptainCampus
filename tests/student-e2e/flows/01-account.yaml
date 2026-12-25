@@ -1,0 +1,17 @@
+appId: com.captaincampus.student
+name: Student login, required fields and logout
+---
+- runFlow: ../steps/home.yaml
+- runFlow: ../steps/logout.yaml
+- tapOn: "Sign In"
+- assertVisible: "(?s).*Please enter your email.*"
+- assertVisible: "(?s).*Please enter your password.*"
+- scrollUntilVisible:
+    element: "Create Account"
+- tapOn: "Create Account"
+- scrollUntilVisible:
+    element: "Sign In"
+- tapOn: "Sign In"
+- assertVisible: "Welcome Back"
+- runFlow: ../steps/login.yaml
+- assertVisible: ".*Synthetic Eligible Student.*"

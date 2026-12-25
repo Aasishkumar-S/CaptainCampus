@@ -20,6 +20,8 @@ GeneratedPluginRegistrant.java
 # Firebase
 .firebase/
 firebase-debug.log
+/test-results/
+/playwright-report/
 database-debug.log
 firestore-debug.log
 ui-debug.log
@@ -61,3 +63,12 @@ jest-results/
 **/*serviceAccount*.json
 **/*firebase-adminsdk*.json
 **/*firebase-admin*.json
+/services/backend/credentials/
+*.jks
+*.p12
+*.pfx
+/hardware/esp32_gps_tracker/gps_tracker_config.h
+
+# Local Android migration backups
+/apps/student_app/android/app/build.gradle.old
+/apps/student_app/android_backup/

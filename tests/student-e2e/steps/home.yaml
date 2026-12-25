@@ -1,0 +1,26 @@
+appId: com.captaincampus.student
+---
+- launchApp:
+    stopApp: true
+- repeat:
+    times: 3
+    while:
+      visible: "^(Stop Details|Route Details|All Routes|Missed Bus Assistant|Boarding Guidance|Notification Preferences)$"
+      notVisible: '(?s)^Home\nTab 1 of 5$'
+    commands:
+      - pressKey: Back
+- extendedWaitUntil:
+    visible: '(?s)^(Welcome Back|KRCT Campus Shuttles|Home\nTab 1 of 5)$'
+    timeout: 15000
+- runFlow:
+    when:
+      visible: "Welcome Back"
+    file: login.yaml
+- runFlow:
+    when:
+      visible: '(?s)^Home\nTab 1 of 5$'
+    commands:
+      - tapOn: '(?s)^Home\nTab 1 of 5$'
+- extendedWaitUntil:
+    visible: "KRCT Campus Shuttles"
+    timeout: 15000

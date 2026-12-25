@@ -7,6 +7,7 @@ export interface Bus {
   capacity: number;
   driverId?: string;
   gpsDeviceId?: string;
+  trackingSource?: 'unconfigured' | 'esp32' | 'mobile_gps';
   currentRouteId?: string;
   currentTripId?: string;
   status: BusStatus;

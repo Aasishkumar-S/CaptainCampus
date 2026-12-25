@@ -11,41 +11,41 @@ export interface TelemetryPayload {
 }
 
 export class GpsPublisher {
-  constructor(private apiUrl: string, private deviceSecret: string) {}
+  private readonly locationUrl: URL;
+
+  constructor(apiUrl: string, private deviceToken: string) {
+    const url = new URL(apiUrl);
+    if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) ||
+        url.username || url.password || url.search || url.hash ||
+        !['/api/v1', '/api/v1/'].includes(url.pathname)) {
+      throw new Error('The GPS simulator requires a loopback /api/v1 backend.');
+    }
+    if (!deviceToken.trim()) throw new Error('A provisioned GPS device token is required.');
+    this.locationUrl = new URL('telemetry/location', url.href.replace(/\/?$/, '/'));
+  }
 
   async publishLocation(payload: TelemetryPayload): Promise<boolean> {
     try {
-      const url = `${this.apiUrl.replace(/\/$/, '')}/telemetry/location`;
-      const response = await fetch(url, {
+      const response = await fetch(this.locationUrl, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
-          'X-Device-Token': this.deviceSecret,
+          'X-Device-Token': this.deviceToken,
           'X-Device-Id': payload.deviceId,
         },
         body: JSON.stringify(payload),
       });
 
       if (!response.ok) {
-        const errorText = await response.text();
-        console.error(
-          `[GpsPublisher] Failed to publish location for ${payload.busId} (${response.status}): ${errorText}`
-        );
+        console.error(`[GpsPublisher] Telemetry rejected (HTTP ${response.status}).`);
         return false;
       }
 
       return true;
-    } catch (error: any) {
-      console.error(
-        `[GpsPublisher] Network error publishing location for ${payload.busId}:`,
-        error?.message || error
-      );
+    } catch {
+      console.error('[GpsPublisher] Could not reach the local telemetry endpoint.');
       return false;
     }
   }
 }
-
-export const gpsPublisher = new GpsPublisher(
-  process.env.BACKEND_API_URL || 'http://localhost:4000/api/v1',
-  process.env.GPS_DEVICE_SECRET || 'change_this_to_a_long_random_secret_in_production'
-);

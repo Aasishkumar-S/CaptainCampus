@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/widgets/common/custom_snackbar.dart';
 import '../../../auth/presentation/providers/auth_provider.dart';
+import '../../../buses/presentation/providers/bus_providers.dart';
 
 class ProfileScreen extends ConsumerWidget {
   const ProfileScreen({super.key});
@@ -29,10 +30,15 @@ class ProfileScreen extends ConsumerWidget {
             ),
             onPressed: () async {
               Navigator.of(ctx).pop();
-              await ref.read(authControllerProvider.notifier).signOut();
+              final signedOut =
+                  await ref.read(authControllerProvider.notifier).signOut();
               if (context.mounted) {
-                CustomSnackBar.showInfo(context, 'Signed out successfully.');
-                context.go('/login');
+                if (signedOut) {
+                  CustomSnackBar.showInfo(context, 'Signed out successfully.');
+                } else {
+                  CustomSnackBar.showError(
+                      context, 'Could not sign out. Please try again.');
+                }
               }
             },
             child: const Text('Sign Out'),
@@ -46,25 +52,25 @@ class ProfileScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final userProfileAsync = ref.watch(userProfileProvider);
     final user = ref.watch(authStateProvider).value;
+    final preferredStopId = userProfileAsync.value?.preferredStopId;
+    final preferredStop = preferredStopId == null
+        ? null
+        : ref.watch(stopDetailsProvider(preferredStopId));
 
-    final displayName = userProfileAsync.value?.name ??
-        user?.displayName ??
-        'Campus Student';
-    final email = userProfileAsync.value?.email ??
-        user?.email ??
-        'student@college.edu';
-    final studentId = userProfileAsync.value?.studentId ?? 'STU-2024-001';
+    final displayName =
+        userProfileAsync.value?.name ?? user?.displayName ?? 'Campus Student';
+    final email =
+        userProfileAsync.value?.email ?? user?.email ?? 'Email unavailable';
+    final studentId = userProfileAsync.value?.studentId;
     final role = userProfileAsync.value?.role.toUpperCase() ?? 'STUDENT';
 
-    String initials = 'ST';
-    if (displayName.trim().isNotEmpty) {
-      final parts = displayName.trim().split(' ');
-      if (parts.length >= 2) {
-        initials = '${parts[0][0]}${parts[1][0]}'.toUpperCase();
-      } else {
-        initials = parts[0][0].toUpperCase();
-      }
-    }
+    final initials = displayName
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((part) => part.isNotEmpty)
+        .take(2)
+        .map((part) => part.characters.first.toUpperCase())
+        .join();
 
     return Scaffold(
       appBar: AppBar(
@@ -84,7 +90,7 @@ class ProfileScreen extends ConsumerWidget {
                       radius: 42,
                       backgroundColor: AppColors.primary,
                       child: Text(
-                        initials,
+                        initials.isEmpty ? 'ST' : initials,
                         style: const TextStyle(
                           color: Colors.white,
                           fontSize: 28,
@@ -95,6 +101,7 @@ class ProfileScreen extends ConsumerWidget {
                     const SizedBox(height: 14),
                     Text(
                       displayName,
+                      textAlign: TextAlign.center,
                       style: const TextStyle(
                         fontSize: 20,
                         fontWeight: FontWeight.bold,
@@ -104,6 +111,7 @@ class ProfileScreen extends ConsumerWidget {
                     const SizedBox(height: 4),
                     Text(
                       email,
+                      textAlign: TextAlign.center,
                       style: const TextStyle(
                         fontSize: 14,
                         color: AppColors.textSecondary,
@@ -120,7 +128,10 @@ class ProfileScreen extends ConsumerWidget {
                         borderRadius: BorderRadius.circular(20),
                       ),
                       child: Text(
-                        'Role: $role  •  ID: $studentId',
+                        studentId == null || studentId.isEmpty
+                            ? role
+                            : '$role · $studentId',
+                        textAlign: TextAlign.center,
                         style: const TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w600,
@@ -142,7 +153,12 @@ class ProfileScreen extends ConsumerWidget {
                     leading: const Icon(Icons.pin_drop_outlined,
                         color: AppColors.primary),
                     title: const Text('Preferred Stop'),
-                    subtitle: const Text('Not set'),
+                    subtitle: Text(preferredStop?.asData?.value.stopName ??
+                        (preferredStopId == null
+                            ? 'Not set'
+                            : preferredStop?.isLoading == true
+                                ? 'Loading preferred stop…'
+                                : 'Preferred stop unavailable')),
                     trailing: const Icon(Icons.arrow_forward_ios_rounded,
                         size: 16, color: AppColors.textTertiary),
                     onTap: () {
@@ -154,44 +170,33 @@ class ProfileScreen extends ConsumerWidget {
                     leading: const Icon(Icons.notifications_active_outlined,
                         color: AppColors.primary),
                     title: const Text('Notification Preferences'),
-                    subtitle: const Text('Arrival alerts (10 min prior)'),
                     trailing: const Icon(Icons.arrow_forward_ios_rounded,
                         size: 16, color: AppColors.textTertiary),
-                    onTap: () {
-                      CustomSnackBar.showInfo(
-                          context, 'Notification settings will sync with device');
-                    },
+                    onTap: () => context.push('/notification-preferences'),
                   ),
                   const Divider(),
                   ListTile(
                     leading: const Icon(Icons.privacy_tip_outlined,
                         color: AppColors.primary),
-                    title: const Text('Privacy Policy'),
+                    title: const Text('Privacy Information'),
                     trailing: const Icon(Icons.arrow_forward_ios_rounded,
                         size: 16, color: AppColors.textTertiary),
-                    onTap: () {
-                      CustomSnackBar.showInfo(
-                          context, 'Captain Campus collects bus telemetry only.');
-                    },
+                    onTap: () => context.push('/privacy'),
                   ),
                   const Divider(),
                   ListTile(
                     leading: const Icon(Icons.support_agent_outlined,
                         color: AppColors.primary),
-                    title: const Text('Support & Contact'),
-                    subtitle: const Text('transport@campus.edu'),
+                    title: const Text('College Support'),
                     trailing: const Icon(Icons.arrow_forward_ios_rounded,
                         size: 16, color: AppColors.textTertiary),
-                    onTap: () {
-                      CustomSnackBar.showInfo(
-                          context, 'Contact campus transport desk: ext 404');
-                    },
+                    onTap: () => context.push('/support'),
                   ),
                   const Divider(),
                   const ListTile(
                     leading: Icon(Icons.info_outline, color: AppColors.primary),
                     title: Text('App Version'),
-                    trailing: Text(
+                    subtitle: Text(
                       '1.0.0 (Build 1)',
                       style: TextStyle(
                         color: AppColors.textSecondary,

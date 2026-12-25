@@ -5,8 +5,9 @@ import { authLimiter } from '../middleware/rateLimiter';
 import { asyncHandler, AppError } from '../middleware/errorHandler';
 import { successResponse } from '../utils/responseHelpers';
 import { writeAuditLog } from '../utils/auditLogger';
-import { COLLECTIONS, User, UserProfile } from '@captain-campus/shared_types';
+import { ARRIVAL_REMINDER_MINUTES, COLLECTIONS, User, UserProfile } from '@captain-campus/shared_types';
 import { z } from 'zod';
+import { boardingStopIds, documentId } from './boarding';
 
 const router = Router();
 
@@ -14,8 +15,8 @@ const registerProfileSchema = z.object({
   name: z.string().min(1, 'Name is required').max(100),
   studentId: z.string().optional(),
   phone: z.string().optional(),
-  preferredStopId: z.string().optional(),
-  preferredRouteId: z.string().optional(),
+  preferredStopId: documentId.optional(),
+  preferredRouteId: documentId.optional(),
   photoUrl: z.string().url().optional(),
 });
 
@@ -45,7 +46,9 @@ router.get(
       preferredStopId: userData.preferredStopId,
       preferredRouteId: userData.preferredRouteId,
       photoUrl: userData.photoUrl,
-      notificationPreferences: userData.notificationPreferences,
+      notificationPreferences: userData.notificationPreferences ? {
+        ...userData.notificationPreferences, approachingMinutes: ARRIVAL_REMINDER_MINUTES,
+      } : undefined,
     };
 
     res.json(successResponse(profile));
@@ -67,6 +70,18 @@ router.post(
 
     // Validate request body
     const validatedData = registerProfileSchema.parse(req.body);
+    if (validatedData.preferredStopId && !(await boardingStopIds()).has(validatedData.preferredStopId)) {
+      throw new AppError('Choose an eligible boarding stop.', 400, 'INELIGIBLE_BOARDING_STOP');
+    }
+    if (validatedData.preferredRouteId) {
+      const route = await db.collection(COLLECTIONS.ROUTES).doc(validatedData.preferredRouteId).get();
+      const stop = validatedData.preferredStopId;
+      if (!route.exists || route.get('status') !== 'active' ||
+          (stop && !route.data()?.stopSequence?.some((entry: { stopId: string; isPickup: boolean }) =>
+            entry.stopId === stop && entry.isPickup))) {
+        throw new AppError('Choose an active route serving the preferred boarding stop.', 400, 'INELIGIBLE_ROUTE');
+      }
+    }
 
     const userDocRef = db.collection(COLLECTIONS.USERS).doc(uid);
     const existingSnap = await userDocRef.get();
@@ -81,18 +96,18 @@ router.post(
       userId: uid,
       name: validatedData.name,
       email,
-      studentId: validatedData.studentId,
-      phone: validatedData.phone,
+      ...(validatedData.studentId ? { studentId: validatedData.studentId } : {}),
+      ...(validatedData.phone ? { phone: validatedData.phone } : {}),
       role: 'student', // Initial signup defaults to student
-      preferredStopId: validatedData.preferredStopId,
-      preferredRouteId: validatedData.preferredRouteId,
-      photoUrl: validatedData.photoUrl,
+      ...(validatedData.preferredStopId ? { preferredStopId: validatedData.preferredStopId } : {}),
+      ...(validatedData.preferredRouteId ? { preferredRouteId: validatedData.preferredRouteId } : {}),
+      ...(validatedData.photoUrl ? { photoUrl: validatedData.photoUrl } : {}),
       status: 'active',
       createdAt: now,
       updatedAt: now,
       notificationPreferences: {
         busApproaching: true,
-        approachingMinutes: 10,
+        approachingMinutes: ARRIVAL_REMINDER_MINUTES,
         delays: true,
         cancellations: true,
         routeChanges: true,
@@ -100,7 +115,10 @@ router.post(
       },
     };
 
-    await userDocRef.set(newUser);
+    await userDocRef.create(newUser).catch((error: { code?: number }) => {
+      if (error.code === 6) throw new AppError('User profile already registered', 409, 'PROFILE_ALREADY_EXISTS');
+      throw error;
+    });
 
     await writeAuditLog({
       actorId: uid,

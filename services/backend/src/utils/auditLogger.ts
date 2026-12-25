@@ -1,6 +1,6 @@
 import { COLLECTIONS, AuditAction, AuditLog } from '@captain-campus/shared_types';
 import { db } from '../config/firebase';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'node:crypto';
 
 /**
  * Writes an entry to the Firestore auditLogs collection using the Admin SDK.
@@ -19,25 +19,25 @@ export async function writeAuditLog(params: {
   userAgent?: string;
 }): Promise<void> {
   try {
-    const logId = uuidv4();
+    const logId = randomUUID();
     const logEntry: AuditLog = {
       logId,
       actorId: params.actorId,
-      actorEmail: params.actorEmail,
-      actorRole: params.actorRole,
+      ...(params.actorEmail ? { actorEmail: params.actorEmail } : {}),
+      ...(params.actorRole ? { actorRole: params.actorRole } : {}),
       action: params.action,
       affectedCollection: params.affectedCollection,
       affectedDocId: params.affectedDocId,
-      before: params.before,
-      after: params.after,
-      ipAddress: params.ipAddress,
-      userAgent: params.userAgent,
+      ...(params.before ? { before: params.before } : {}),
+      ...(params.after ? { after: params.after } : {}),
+      ...(params.ipAddress ? { ipAddress: params.ipAddress } : {}),
+      ...(params.userAgent ? { userAgent: params.userAgent } : {}),
       timestamp: new Date().toISOString(),
     };
 
     await db.collection(COLLECTIONS.AUDIT_LOGS).doc(logId).set(logEntry);
-  } catch (error) {
+  } catch {
     // Silently log warning to server console, do not throw
-    console.warn('[AuditLogger] Failed to write audit log entry:', error);
+    console.warn('[AuditLogger] Failed to write audit log entry');
   }
 }

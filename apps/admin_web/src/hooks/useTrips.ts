@@ -1,19 +1,21 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '@/lib/api';
-import type { Trip, TripSummary, ApiResponse } from '@captain-campus/shared_types';
+import type { Trip, PaginatedResponse, ApiResponse } from '@captain-campus/shared_types';
+import { reportsKey } from './useOperationalReport';
 
 export interface TripFilters {
   status?: string;
   routeId?: string;
   busId?: string;
   driverId?: string;
-  startDate?: string;
-  endDate?: string;
+  date?: string;
+  search?: string;
+  page?: number;
 }
 
 const TRIPS_KEY = ['trips'];
 
-export function useTrips(filters?: TripFilters) {
+export function useTripPage(filters?: TripFilters) {
   const queryParams = new URLSearchParams();
   if (filters) {
     Object.entries(filters).forEach(([key, value]) => {
@@ -28,17 +30,17 @@ export function useTrips(filters?: TripFilters) {
   return useQuery({
     queryKey: [...TRIPS_KEY, filters || {}],
     queryFn: async () => {
-      const res = await apiClient.get<ApiResponse<Trip[] | { items: Trip[] } | TripSummary[]>>(path);
-      if (Array.isArray(res.data)) {
-        return res.data as Trip[];
-      }
-      if (res.data && typeof res.data === 'object' && 'items' in res.data) {
-        return (res.data as { items: Trip[] }).items;
-      }
-      return [] as Trip[];
+      const { data } = await apiClient.get<ApiResponse<PaginatedResponse<Trip>>>(path);
+      if (!data || !Array.isArray(data.items)) throw new Error('The server did not return a trip list.');
+      return data;
     },
     staleTime: 15_000,
   });
+}
+
+export function useTrips(filters?: TripFilters) {
+  const query = useTripPage(filters);
+  return { ...query, data: query.data?.items };
 }
 
 export function useTrip(tripId: string) {
@@ -53,10 +55,11 @@ export function useCreateTrip() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (data: Partial<Trip>) => apiClient.post<ApiResponse<Trip>>('/admin/trips', data),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: TRIPS_KEY });
-      qc.invalidateQueries({ queryKey: ['dashboard'] });
-    },
+    onSuccess: () => Promise.all([
+      qc.invalidateQueries({ queryKey: TRIPS_KEY }),
+      qc.invalidateQueries({ queryKey: ['dashboard'] }),
+      qc.invalidateQueries({ queryKey: reportsKey }),
+    ]),
   });
 }
 
@@ -64,11 +67,13 @@ export function useStartTrip() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (tripId: string) => apiClient.patch<ApiResponse<Trip>>(`/admin/trips/${tripId}/start`),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: TRIPS_KEY });
-      qc.invalidateQueries({ queryKey: ['buses'] });
-      qc.invalidateQueries({ queryKey: ['dashboard'] });
-    },
+    onSuccess: () => Promise.all([
+      qc.invalidateQueries({ queryKey: TRIPS_KEY }),
+      qc.invalidateQueries({ queryKey: ['buses'] }),
+      qc.invalidateQueries({ queryKey: ['drivers'] }),
+      qc.invalidateQueries({ queryKey: ['dashboard'] }),
+      qc.invalidateQueries({ queryKey: reportsKey }),
+    ]),
   });
 }
 
@@ -76,11 +81,13 @@ export function useEndTrip() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (tripId: string) => apiClient.patch<ApiResponse<Trip>>(`/admin/trips/${tripId}/end`),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: TRIPS_KEY });
-      qc.invalidateQueries({ queryKey: ['buses'] });
-      qc.invalidateQueries({ queryKey: ['dashboard'] });
-    },
+    onSuccess: () => Promise.all([
+      qc.invalidateQueries({ queryKey: TRIPS_KEY }),
+      qc.invalidateQueries({ queryKey: ['buses'] }),
+      qc.invalidateQueries({ queryKey: ['drivers'] }),
+      qc.invalidateQueries({ queryKey: ['dashboard'] }),
+      qc.invalidateQueries({ queryKey: reportsKey }),
+    ]),
   });
 }
 
@@ -93,6 +100,7 @@ export function useCancelTrip() {
       qc.invalidateQueries({ queryKey: TRIPS_KEY });
       qc.invalidateQueries({ queryKey: ['buses'] });
       qc.invalidateQueries({ queryKey: ['dashboard'] });
+      qc.invalidateQueries({ queryKey: reportsKey });
     },
   });
 }
@@ -105,6 +113,7 @@ export function useDelayTrip() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: TRIPS_KEY });
       qc.invalidateQueries({ queryKey: ['dashboard'] });
+      qc.invalidateQueries({ queryKey: reportsKey });
     },
   });
 }

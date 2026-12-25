@@ -13,7 +13,7 @@ A high-fidelity GPS telemetry simulator and database seeder for the **Captain Ca
   - **Signal Loss Simulation**: Periodic drop of telemetry packets to test offline and reconnection UI states.
   - **Stopped Vehicle**: Zero-speed waypoint dwelling.
 - **Dynamic Scenario Rotation**: Automatically rotates scenarios on schedules (e.g. CC-04 alternates delays every 5 minutes, CC-02 loses GPS signal for 30 seconds every 8 minutes).
-- **One-Command Seeding**: Seeds 20 campus stops, 3 distinct bus routes, 4 fleet buses, 3 licensed drivers, 4 registered GPS devices, active trips, and campus announcements using batched Firestore transactions.
+- **One-Command Seeding**: Seeds 20 campus stops, 3 distinct bus routes, 4 fleet buses, 3 licensed drivers, active trips, and campus announcements using batched Firestore transactions.
 
 ---
 
@@ -37,18 +37,9 @@ Review and adjust the environment variables in `.env`:
 
 ```env
 # Firebase Configuration
-FIREBASE_PROJECT_ID=captain-campus-dev
-FIREBASE_DATABASE_URL=https://captain-campus-dev-default-rtdb.firebaseio.com
-FIREBASE_SERVICE_ACCOUNT_PATH=../../services/backend/service-account.json
-
-# Local Emulator Hosts (when testing locally)
-FIREBASE_AUTH_EMULATOR_HOST=localhost:9099
-FIREBASE_FIRESTORE_EMULATOR_HOST=localhost:8080
-FIREBASE_DATABASE_EMULATOR_HOST=localhost:9000
-
-# Backend API Endpoint
-BACKEND_API_URL=http://localhost:4000/api/v1
-GPS_DEVICE_SECRET=change_this_to_a_long_random_secret_in_production
+FIREBASE_PROJECT_ID=demo-captain-campus
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8080
+BACKEND_API_URL=http://127.0.0.1:4010/api/v1
 
 # Simulator Parameters
 SIMULATOR_UPDATE_INTERVAL_MS=5000
@@ -76,12 +67,11 @@ Before running the simulator or web dashboards, populate Firestore with standard
 ```bash
 npm run seed
 ```
-This command clears existing simulator collections and writes:
+Run this only on a fresh disposable demo emulator. It clears simulator collections and writes:
 - **20 Campus Stops** (Main Gate, Admin Block, Library, Hostels, etc.)
 - **3 Bus Routes** (R1 Inbound, R2 Circular, R3 Express Outbound)
 - **4 Buses** (`CC-01`, `CC-02`, `CC-03`, `CC-04`)
 - **3 Drivers** (Rajesh Kumar, Suresh Patel, Mohan Das)
-- **4 GPS Devices** (`SIM-DEVICE-01` to `SIM-DEVICE-04`)
 - **2 Active Trips** (`trip-001`, `trip-002`)
 - **1 Broadcast Announcement** (Route R3 Delay Warning)
 
@@ -95,13 +85,15 @@ npm run seed:clear
 
 ## Running the Simulator
 
-To launch the simulator daemon with live console logging:
+In the demo admin UI, enable simulated telemetry and register each required device with its exact roster ID, simulator type and assigned bus. Supply each one-time provisioning token through the launcher's private environment, using SIM_DEVICE_01_TOKEN through SIM_DEVICE_04_TOKEN. Only configured agents start. Each bus needs one active trip for Live Map and ETA visibility.
+
+Run the simulator locally:
 
 ```bash
 npm run dev
 ```
 
-To build and run in production mode:
+To run the compiled simulator against the local demo backend:
 ```bash
 npm run build
 npm start
@@ -149,18 +141,18 @@ Web apps and mobile apps subscribe to this RTDB path for sub-second, battery-eff
 ## Adding More Routes or Buses
 
 1. **Add Route/Stops**: Open `src/data/routeData.ts` and define new coordinates or new `SimRoute` objects.
-2. **Add Fleet Vehicle**: In `src/index.ts`, instantiate an additional `BusAgent`:
+2. **Add Fleet Vehicle**: Add an entry to the bus-agent configurations in src/index.ts.
    ```typescript
-   new BusAgent({
+   {
      busId: 'bus-cc-05',
      busNumber: 'CC-05',
      deviceId: 'SIM-DEVICE-05',
      route: YOUR_NEW_ROUTE,
      startStopIndex: 0,
      scenario: 'normal',
-   })
+   }
    ```
-3. **Update Seeder**: Add corresponding entries in `src/data/seed.ts` so foreign keys and registrations exist in Firestore.
+3. **Provision the device**: Add the route and bus fixtures, then register the device through the demo admin GPS registry.
 
 ---
 
@@ -171,7 +163,7 @@ Real hardware devices communicate with the backend using the exact same REST con
 - **Endpoint**: `POST /api/v1/telemetry/location`
 - **Headers**:
   - `Content-Type: application/json`
-  - `X-Device-Token: <GPS_DEVICE_SECRET>`
+  - `X-Device-Token: <PROVISIONED_DEVICE_TOKEN>`
   - `X-Device-Id: <REGISTERED_DEVICE_ID>`
 - **Body**:
   ```json

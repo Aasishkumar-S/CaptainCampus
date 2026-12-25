@@ -35,5 +35,7 @@ export interface ETAResult {
   lastLocationUpdate: number;           // Unix ms
   isStale: boolean;
   confidence: 'high' | 'medium' | 'low' | 'unavailable';
-  source: 'routes_api' | 'calculated' | 'timetable';
+  source: 'routes_api' | 'calculated' | 'timetable' | 'unavailable';
+  telemetryStatus?: 'fresh' | 'stale' | 'unavailable';
+  isSimulated?: boolean;
 }

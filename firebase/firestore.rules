@@ -21,11 +21,16 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
+    function sessionAllowed(profile) {
+      return profile.get('sessionRevokedAt', 0) < request.auth.token.auth_time;
+    }
+
     // Checks if user document exists and has the given role
     function hasRole(role) {
       return isAuthenticated() &&
         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        getUserData().role == role;
+        getUserData().role == role &&
+        getUserData().get('status', 'active') == 'active' && sessionAllowed(getUserData());
     }
 
     // Checks if the user is an admin or super_admin
@@ -33,103 +38,93 @@ service cloud.firestore {
       return hasRole('admin') || hasRole('super_admin');
     }
 
-    // Checks if the user is a super_admin
-    function isSuperAdmin() {
-      return hasRole('super_admin');
-    }
-
     // Checks if user is active (not disabled or suspended)
     function isActiveUser() {
       return isAuthenticated() &&
         exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        getUserData().status == 'active';
+        getUserData().get('status', 'active') == 'active' && sessionAllowed(getUserData());
     }
 
     // =========================================================================
     // USERS COLLECTION
-    // Users can read and update their own document (or admins can read/write)
+    // Direct own-profile access and student registration only.
     // =========================================================================
     match /users/{userId} {
-      // User can read their own profile, or admins can read any user doc
-      allow read: if isOwner(userId) || isAdmin();
-
-      // Creation: Authenticated user can create their own doc on initial signup, or admin
-      allow create: if (isOwner(userId) && request.resource.data.role == 'student') || isAdmin();
-
-      // Update: User can update their own profile (cannot escalate their role), or admin
-      allow update: if (
-        isOwner(userId) &&
-        request.resource.data.role == resource.data.role &&
-        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'status']))
-      ) || isAdmin();
-
-      // Deletion: Admin only
-      allow delete: if isAdmin();
+      // The directory API strips private fields. Direct access is needed only
+      // for the signed-in app's own active profile and student signup.
+      allow get: if isOwner(userId) && resource.data.get('status', 'active') == 'active' && sessionAllowed(resource.data);
+      allow create: if isOwner(userId) && request.resource.data.role == 'student' &&
+        request.resource.data.userId == userId && request.resource.data.email == request.auth.token.email &&
+        request.resource.data.keys().hasOnly(['userId', 'email', 'name', 'role', 'studentId', 'preferredStopId',
+          'profilePhotoUrl', 'createdAt', 'updatedAt', 'status']) &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100 &&
+        request.resource.data.get('status', 'active') == 'active' && request.resource.data.get('preferredStopId', null) == null;
+      allow update: if isOwner(userId) && resource.data.role == 'student' && isActiveUser() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'studentId', 'profilePhotoUrl', 'updatedAt']) &&
+        request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 100;
+      allow delete: if false;
     }
 
     // =========================================================================
     // BUSES COLLECTION
-    // Students / authenticated users can read. Client writes strictly denied for students.
+    // Active transit viewers can read. Catalog mutations use the API.
     // =========================================================================
     match /buses/{busId} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin();
+      allow read: if hasRole('student') || isAdmin();
+      allow write: if false;
     }
 
     // =========================================================================
     // ROUTES COLLECTION
-    // Authenticated users can read active routes. Client writes admin only.
+    // Active transit viewers can read; mutations use the API.
     // =========================================================================
     match /routes/{routeId} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin();
+      allow read: if hasRole('student') || isAdmin();
+      allow write: if false;
     }
 
     // =========================================================================
     // STOPS COLLECTION
-    // Authenticated users can read transit stops. Client writes admin only.
+    // Active transit viewers can read; mutations use the API.
     // =========================================================================
     match /stops/{stopId} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin();
+      allow read: if hasRole('student') || isAdmin();
+      allow write: if false;
     }
 
     // =========================================================================
     // TRIPS COLLECTION
-    // Authenticated users can read scheduled / active trips. Writes admin only.
+    // Active transit viewers can read; mutations use the API.
     // =========================================================================
     match /trips/{tripId} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin();
+      allow read: if hasRole('student') || isAdmin();
+      allow write: if false;
     }
 
     // =========================================================================
     // ANNOUNCEMENTS COLLECTION
-    // Authenticated users can read announcements. Writes admin only.
+    // The backend applies audience checks for student announcement reads.
     // =========================================================================
     match /announcements/{announcementId} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin();
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
     // =========================================================================
     // NOTIFICATIONS COLLECTION
-    // Students can read/write (e.g. mark read) ONLY their own notifications.
+    // The backend owns inbox access and read receipts.
     // =========================================================================
     match /notifications/{notificationId} {
-      allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow update: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
-      allow create: if isAdmin();
-      allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow read: if isAdmin();
+      allow write: if false;
     }
 
     // =========================================================================
     // LIVE LOCATIONS (If synced into Firestore)
-    // Read allowed for authenticated users. All client writes denied.
+    // Server-only raw location records.
     // =========================================================================
     match /liveLocations/{busId} {
-      allow read: if isAuthenticated();
-      allow write: if false; // Server Admin SDK only
+      allow read, write: if false; // Server Admin SDK only
     }
 
     // =========================================================================
@@ -144,25 +139,36 @@ service cloud.firestore {
 
     // =========================================================================
     // GPS DEVICES COLLECTION
-    // Block access from all client-side writes. Admins can read.
+    // Registry access goes through the API, which excludes legacy credentials.
     // =========================================================================
     match /gpsDevices/{deviceId} {
-      allow read: if isAdmin();
-      allow write: if false; // Managed via server backend Admin SDK
+      allow read, write: if false;
     }
 
     // =========================================================================
     // DRIVERS COLLECTION
-    // Authenticated users can read basic driver info. Writes admin only.
+    // Driver registry access is restricted to the authenticated API.
     // =========================================================================
     match /drivers/{driverId} {
-      allow read: if isAuthenticated();
-      allow write: if isAdmin();
+      allow read: if false;
+      allow write: if false;
     }
 
     // =========================================================================
     // DEFAULT CATCH-ALL: Deny everything else
     // =========================================================================
+    match /driverTracking/{driverId} {
+      allow read, write: if false;
+    }
+
+    match /arrivalAlertWindows/{windowId} {
+      allow read, write: if false;
+    }
+
+    match /arrivalAlertDeliveries/{deliveryId} {
+      allow read, write: if false;
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

@@ -1,0 +1,44 @@
+appId: com.captaincampus.student
+name: Synthetic account registration and password confirmation
+---
+- runFlow: ../steps/home.yaml
+- runFlow: ../steps/logout.yaml
+- tapOn: "Create Account"
+- tapOn: "(?s).*Jane Doe.*"
+- inputText: "Maestro Synthetic Registrant"
+- hideKeyboard
+- tapOn: "(?s).*jane.doe@campus.edu.*"
+- inputText: ${REGISTRATION_EMAIL}
+- hideKeyboard
+- scrollUntilVisible:
+    element: "(?s).*At least 8 characters.*"
+- tapOn: "(?s).*At least 8 characters.*"
+- inputText: ${STUDENT_PASSWORD}
+- hideKeyboard
+- scrollUntilVisible:
+    element: "(?s).*Re-enter your password.*"
+- tapOn: "(?s).*Re-enter your password.*"
+- inputText: "x"
+- hideKeyboard
+- scrollUntilVisible:
+    element:
+      text: "^Create Account$"
+      index: 1
+- tapOn:
+    text: "^Create Account$"
+    index: 1
+- assertVisible: "(?s).*Passwords do not match.*"
+- tapOn:
+    text: "(?s).*Re-enter your password.*|^[•●x]$"
+- eraseText: 1
+- inputText: ${STUDENT_PASSWORD}
+- hideKeyboard
+- tapOn:
+    text: "^Create Account$"
+    index: 1
+- extendedWaitUntil:
+    visible: "KRCT Campus Shuttles"
+    timeout: 20000
+- assertVisible: ".*Maestro Synthetic Registrant.*"
+- runFlow: ../steps/logout.yaml
+- runFlow: ../steps/login.yaml

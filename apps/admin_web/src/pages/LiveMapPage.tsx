@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState, useMemo } from 'react';
-import { ref, onValue, off } from 'firebase/database';
-import { rtdb } from '@/lib/firebase';
-import { GPS_STALE_THRESHOLD_MS } from '@captain-campus/shared_types';
-import type { LiveLocation, Route, Stop, Bus } from '@captain-campus/shared_types';
-import { useRoutes } from '@/hooks/useRoutes';
+import { useFleetLocations } from '@/hooks/useFleetLocations';
+import { useGoogleMaps } from '@/hooks/useGoogleMaps';
+import { useCampusSettings } from '@/hooks/useTransitSettings';
+import { mapsStatus, mapsStatusText } from '@/lib/googleMaps';
+import type { LiveLocation, LiveLocationWithStatus, Route, Stop, Bus } from '@captain-campus/shared_types';
+import { routeDetailQuery, useRoutes } from '@/hooks/useRoutes';
+import { useQueries } from '@tanstack/react-query';
 import { useStops } from '@/hooks/useStops';
 import { useBuses } from '@/hooks/useBuses';
 import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
@@ -18,8 +20,6 @@ import {
   Key,
 } from 'lucide-react';
 
-const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
-const CAMPUS_CENTER = { lat: 10.929386, lng: 78.737022 };
 const bluePinSvg = `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(`
 <svg xmlns="http://www.w3.org/2000/svg" width="34" height="46" viewBox="0 0 34 46">
   <path d="M17 2 C8.7 2 2 8.7 2 17 C2 27.5 17 44 17 44 C17 44 32 27.5 32 17 C32 8.7 25.3 2 17 2 Z" fill="#3b82f6" stroke="#ffffff" stroke-width="2"/>
@@ -40,62 +40,36 @@ export const LiveMapPage: React.FC = () => {
   const markersRef = useRef<Map<string, google.maps.Marker>>(new Map());
   const polylinesRef = useRef<google.maps.Polyline[]>([]);
 
-  const [liveLocations, setLiveLocations] = useState<Record<string, LiveLocation>>({});
-  const [mapReady, setMapReady] = useState(false);
-  const [mapError, setMapError] = useState<string | null>(null);
+  const fleetLocations = useFleetLocations();
+  const liveLocations: Record<string, LiveLocationWithStatus> = fleetLocations.isError ? {} : fleetLocations.data ?? {};
+  const loader = useGoogleMaps();
+  const [initializationError, setInitializationError] = useState<string | null>(null);
+  const { data: config, isPending: settingsPending } = useCampusSettings();
+  const mapError = loader.error ?? initializationError;
 
-  const { data: routes = [] } = useRoutes();
+  const { data: routeSummaries = [] } = useRoutes();
+  const routes = useQueries({
+    queries: routeSummaries.filter((route) => route.stopCount > 1).map((route) => routeDetailQuery(route.routeId)),
+    combine: (results) => results.flatMap((result) => result.data ? [result.data] : []),
+  });
   const { data: stops = [] } = useStops();
   const { data: buses = [] } = useBuses();
+  const campus = config?.campus;
+  const firstStop = stops.find((stop) => Number.isFinite(stop.latitude) && Number.isFinite(stop.longitude));
+  const center = campus ?? firstStop;
 
   const stopMap = useMemo(() => new Map(stops.map((s) => [s.stopId, s])), [stops]);
   const busMap = useMemo(() => new Map(buses.map((b) => [b.busId, b])), [buses]);
 
-  // Check if simulated data watermark should appear
-  const isSimulated = useMemo(() => {
-    const locations = Object.values(liveLocations);
-    return locations.length > 0 && locations.every((loc) => loc.source === 'simulator');
-  }, [liveLocations]);
-
-  // 1. Load Google Maps API
-  useEffect(() => {
-    if (!MAPS_API_KEY) {
-      setMapError('MISSING_KEY');
-      return;
-    }
-
-    if (window.google?.maps) {
-      setMapReady(true);
-      return;
-    }
-
-    const scriptId = 'google-maps-script';
-    const existingScript = document.getElementById(scriptId);
-
-    if (existingScript) {
-      existingScript.addEventListener('load', () => setMapReady(true));
-      return;
-    }
-
-    const script = document.createElement('script');
-    script.id = scriptId;
-    script.src = `https://maps.googleapis.com/maps/api/js?key=${MAPS_API_KEY}&libraries=places,geometry`;
-    script.async = true;
-    script.defer = true;
-    script.onload = () => setMapReady(true);
-    script.onerror = () => {
-      setMapError('Failed to load Google Maps script.');
-    };
-    document.head.appendChild(script);
-  }, []);
+  const hasSimulatedTelemetry = Object.values(liveLocations).some((loc) => loc.source === 'simulator');
 
   // 2. Initialize Google Map
   useEffect(() => {
-    if (!mapReady || !mapRef.current || map) return;
+    if (!loader.ready || settingsPending || !center || !mapRef.current || map) return;
 
     try {
       const gMap = new google.maps.Map(mapRef.current, {
-        center: CAMPUS_CENTER,
+        center: { lat: center.latitude, lng: center.longitude },
         zoom: 14,
         mapTypeControl: false,
         streetViewControl: false,
@@ -107,39 +81,15 @@ export const LiveMapPage: React.FC = () => {
       });
       setMap(gMap);
     } catch (err: unknown) {
-      setMapError(err instanceof Error ? err.message : 'Error initializing map');
+      setInitializationError(mapsStatusText[mapsStatus(err)]);
     }
-  }, [mapReady, map]);
-
-  // 3. Listen to RTDB liveLocations
-  useEffect(() => {
-    const locationsRef = ref(rtdb, 'liveLocations');
-    onValue(
-      locationsRef,
-      (snapshot) => {
-        const val = snapshot.val();
-        if (val && typeof val === 'object') {
-          setLiveLocations(val as Record<string, LiveLocation>);
-        } else {
-          setLiveLocations({});
-        }
-      },
-      (error) => {
-        console.warn('RTDB liveLocations subscription error:', error);
-      }
-    );
-
-    return () => {
-      off(locationsRef);
-    };
-  }, []);
+  }, [loader.ready, settingsPending, center, map]);
 
   // 4. Update Markers on Location Changes
   useEffect(() => {
     if (!map || !window.google?.maps) return;
 
     const currentBusIds = new Set(Object.keys(liveLocations));
-    const now = Date.now();
 
     // Remove obsolete markers
     markersRef.current.forEach((marker, busId) => {
@@ -155,11 +105,12 @@ export const LiveMapPage: React.FC = () => {
         return;
       }
 
-      const isStale = loc.timestamp ? now - loc.timestamp > GPS_STALE_THRESHOLD_MS : false;
+      const isStale = loc.isStale;
       const busInfo = busMap.get(busId);
       const busNumber = busInfo?.busNumber || busId;
       const position = { lat: loc.latitude, lng: loc.longitude };
       const iconUrl = isStale ? amberPinSvg : bluePinSvg;
+      const title = `${busNumber} (${loc.source === 'simulator' ? 'Simulated · ' : ''}${isStale ? 'Stale GPS' : 'Fresh GPS'})`;
 
       const existingMarker = markersRef.current.get(busId);
 
@@ -170,12 +121,12 @@ export const LiveMapPage: React.FC = () => {
           scaledSize: new google.maps.Size(30, 40),
           anchor: new google.maps.Point(15, 40),
         });
-        existingMarker.setTitle(`${busNumber} (${isStale ? 'Stale' : 'Live'})`);
+        existingMarker.setTitle(title);
       } else {
         const newMarker = new google.maps.Marker({
           position,
           map,
-          title: `${busNumber} (${isStale ? 'Stale' : 'Live'})`,
+          title,
           label: {
             text: busNumber,
             color: '#ffffff',
@@ -238,8 +189,8 @@ export const LiveMapPage: React.FC = () => {
   }, [map, routes, stops, stopMap]);
 
   const handleRecenter = () => {
-    if (map) {
-      map.panTo(CAMPUS_CENTER);
+    if (map && campus) {
+      map.panTo({ lat: campus.latitude, lng: campus.longitude });
       map.setZoom(14);
     }
   };
@@ -255,17 +206,19 @@ export const LiveMapPage: React.FC = () => {
 
   return (
     <div className="relative flex flex-col h-[calc(100vh-6.5rem)] rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 shadow-sm bg-slate-50 dark:bg-slate-900">
+      {fleetLocations.error && <p role="alert" className="text-rose-600">{fleetLocations.error.message}</p>}
       {/* Top Floating Control Bar */}
       <div className="absolute top-4 left-4 z-20 flex items-center gap-2">
         <button
           onClick={handleRecenter}
+          disabled={!map || !campus}
           className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-white/90 dark:bg-slate-800/90 text-slate-800 dark:text-slate-100 shadow-md backdrop-blur border border-slate-200/80 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800 transition-all"
         >
           <RotateCcw className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
           Recenter Campus
         </button>
 
-        {isSimulated && (
+        {hasSimulatedTelemetry && (
           <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600/90 text-white text-xs font-semibold shadow-md backdrop-blur">
             <Radio className="w-3.5 h-3.5 animate-pulse" />
             SIMULATED TELEMETRY ACTIVE
@@ -301,10 +254,12 @@ export const LiveMapPage: React.FC = () => {
               <AlertTriangle className="w-8 h-8 text-rose-500 mb-2" />
               <div className="text-sm text-rose-600 font-semibold">{mapError}</div>
             </div>
-          ) : !mapReady ? (
+          ) : !loader.ready || settingsPending ? (
             <div className="w-full h-full flex items-center justify-center">
               <LoadingSpinner size="lg" label="Initializing GPS Fleet Map..." />
             </div>
+          ) : !center ? (
+            <p className="p-4 text-sm">A configured campus or registered stop location is required to center the map.</p>
           ) : null}
 
           <div ref={mapRef} className="w-full h-full" />
@@ -319,7 +274,6 @@ export const LiveMapPage: React.FC = () => {
                 Live Fleet ({activeLocationsList.length})
               </h3>
             </div>
-            <span className="text-[11px] text-slate-400 font-mono">RTDB Feed</span>
           </div>
 
           <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
@@ -338,7 +292,7 @@ export const LiveMapPage: React.FC = () => {
                 const bus = busMap.get(busId);
                 const busNumber = bus?.busNumber || busId;
                 const now = Date.now();
-                const isStale = loc.timestamp ? now - loc.timestamp > GPS_STALE_THRESHOLD_MS : false;
+                const isStale = loc.isStale;
                 const secondsAgo = loc.timestamp ? Math.floor((now - loc.timestamp) / 1000) : null;
 
                 return (
@@ -365,17 +319,16 @@ export const LiveMapPage: React.FC = () => {
                         </div>
                       </div>
 
-                      {isStale ? (
-                        <Badge variant="warning" withDot>Stale</Badge>
-                      ) : (
-                        <Badge variant="success" withDot>Live</Badge>
-                      )}
+                      <div className="flex flex-wrap justify-end gap-1">
+                        {loc.source === 'simulator' && <Badge variant="neutral">Simulated</Badge>}
+                        <Badge variant={isStale ? 'warning' : 'success'} withDot>{isStale ? 'Stale GPS' : 'Fresh GPS'}</Badge>
+                      </div>
                     </div>
 
                     <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 border-t border-slate-100 dark:border-slate-800 pt-2">
                       <div className="flex items-center gap-1">
                         <Navigation className="w-3 h-3 text-slate-400" />
-                        <span>{loc.speed !== undefined ? `${Math.round(loc.speed)} km/h` : '0 km/h'}</span>
+                        <span>{loc.speed !== undefined ? `${Math.round(loc.speed)} km/h` : 'Speed unavailable'}</span>
                       </div>
                       <div className="font-mono text-[10px]">
                         {secondsAgo !== null

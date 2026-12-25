@@ -1,7 +1,7 @@
 import 'package:equatable/equatable.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../data/models/missed_bus_model.dart';
-import '../data/repositories/missed_bus_repository.dart';
+import '../../data/models/missed_bus_model.dart';
+import '../../data/repositories/missed_bus_repository.dart';
 
 class MissedBusQueryArgs extends Equatable {
   final String preferredStopId;
@@ -28,8 +28,8 @@ class MissedBusQueryArgs extends Equatable {
       ];
 }
 
-final missedBusRecommendationsProvider =
-    FutureProvider.family<MissedBusResponseModel, MissedBusQueryArgs>(
+final missedBusRecommendationsProvider = FutureProvider.autoDispose
+    .family<MissedBusResponseModel, MissedBusQueryArgs>(
   (ref, args) async {
     final repo = ref.watch(missedBusRepositoryProvider);
     return await repo.getRecommendations(
@@ -41,7 +41,3 @@ final missedBusRecommendationsProvider =
     );
   },
 );
-
-/// Active recommendation selected for turn-by-turn walking guidance
-final selectedRecommendationProvider =
-    StateProvider<MissedBusRecommendationModel?>((ref) => null);

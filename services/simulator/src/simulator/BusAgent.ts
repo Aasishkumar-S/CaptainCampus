@@ -1,5 +1,5 @@
 import { SimRoute, SimStop } from '../data/routeData';
-import { gpsPublisher } from './GpsPublisher';
+import { GpsPublisher } from './GpsPublisher';
 
 export type BusScenario = 'normal' | 'delayed' | 'signal_loss' | 'stopped';
 
@@ -23,7 +23,7 @@ export class BusAgent {
   private config: Required<BusAgentConfig>;
   private skipPublishCount: number = 0; // for signal_loss scenario
 
-  constructor(config: BusAgentConfig) {
+  constructor(config: BusAgentConfig, private readonly publisher: GpsPublisher) {
     this.config = {
       startStopIndex: 0,
       scenario: 'normal',
@@ -148,7 +148,7 @@ export class BusAgent {
       source: 'simulator' as const,
     };
 
-    await gpsPublisher.publishLocation(payload);
+    if (!(await this.publisher.publishLocation(payload))) return;
 
     // Calculate estimated time remaining for current segment
     const remainingSegmentDistanceM = segmentDistanceM * Math.max(0, 1 - this.progressFraction);

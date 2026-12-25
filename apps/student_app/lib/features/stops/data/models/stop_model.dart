@@ -27,8 +27,8 @@ class StopModel extends Equatable {
     return StopModel(
       stopId: json['stopId'] as String? ?? json['id'] as String? ?? '',
       stopName: json['stopName'] as String? ?? json['name'] as String? ?? '',
-      latitude: (json['latitude'] as num?)?.toDouble() ?? 0.0,
-      longitude: (json['longitude'] as num?)?.toDouble() ?? 0.0,
+      latitude: (json['latitude'] as num).toDouble(),
+      longitude: (json['longitude'] as num).toDouble(),
       landmark: json['landmark'] as String? ??
           json['address'] as String? ??
           json['description'] as String?,

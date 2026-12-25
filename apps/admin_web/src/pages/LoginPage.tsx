@@ -1,5 +1,4 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { Bus, Eye, EyeOff, ShieldAlert, Sparkles, ArrowRight, Lock, Mail } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { Button } from '../components/ui/Button';
@@ -13,7 +12,6 @@ export const LoginPage: React.FC = () => {
   const [localError, setLocalError] = useState<string | null>(null);
 
   const { signIn, error: authError } = useAuth();
-  const navigate = useNavigate();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -26,8 +24,7 @@ export const LoginPage: React.FC = () => {
 
     try {
       setIsSubmitting(true);
-      await signIn(email.trim(), password);
-      navigate('/dashboard');
+      await signIn(email.trim(), password, rememberMe);
     } catch (err: unknown) {
       const errorMsg = err instanceof Error ? err.message : 'Authentication failed';
       setLocalError(errorMsg);

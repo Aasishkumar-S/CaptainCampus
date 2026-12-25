@@ -1,0 +1,20 @@
+appId: com.captaincampus.student
+name: Missed Bus Assistant and Boarding Guidance without sharing location
+---
+- runFlow: ../steps/home.yaml
+- tapOn: 'Missed Bus\?'
+- assertVisible: "Missed Bus Assistant"
+- tapOn: "(?s).*Boarding stop.*"
+- assertNotVisible: "Synthetic Campus"
+- tapOn: "Synthetic Origin"
+- tapOn: "Check shuttles"
+- scrollUntilVisible:
+    element: "Boarding Guidance"
+- tapOn: "Boarding Guidance"
+- assertVisible: "Synthetic Origin"
+- assertVisible: "Current location was not shared.*"
+- assertVisible: "A verified walking route.*"
+- tapOn: "View stop details"
+- assertVisible: "Stop Details"
+- pressKey: Back
+- assertVisible: "Boarding Guidance"

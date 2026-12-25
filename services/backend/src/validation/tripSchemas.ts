@@ -1,11 +1,12 @@
 import { z } from 'zod';
+import { dateTimeWithOffset } from './dateTime';
 
 export const createTripSchema = z.object({
   busId: z.string().min(1),
   driverId: z.string().min(1),
   routeId: z.string().min(1),
-  scheduledStart: z.string().datetime({ offset: true }),
-  scheduledEnd: z.string().datetime({ offset: true }).optional(),
+  scheduledStart: dateTimeWithOffset,
+  scheduledEnd: dateTimeWithOffset.optional(),
   notes: z.string().max(500).optional(),
 });
 

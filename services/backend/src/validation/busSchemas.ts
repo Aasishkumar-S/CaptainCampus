@@ -21,6 +21,7 @@ export const createBusSchema = z.object({
 });
 
 export const updateBusSchema = createBusSchema.partial().extend({
+  status: createBusSchema.shape.status.removeDefault().optional(),
   driverId: z.string().nullable().optional(),
   gpsDeviceId: z.string().nullable().optional(),
   currentRouteId: z.string().nullable().optional(),

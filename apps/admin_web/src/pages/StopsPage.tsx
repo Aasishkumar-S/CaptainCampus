@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { MapPin, Plus, Pencil, Ban, Search, CheckCircle } from 'lucide-react';
 import type { Stop } from '@captain-campus/shared_types';
-import { useStops, useDeactivateStop } from '@/hooks/useStops';
+import { useStopRegistry, useDeactivateStop } from '@/hooks/useStops';
 import { useToast } from '@/components/ui/Toast';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
@@ -12,7 +12,7 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { StopFormModal } from '@/components/stops/StopFormModal';
 
 export const StopsPage: React.FC = () => {
-  const { data: stops = [], isLoading, refetch } = useStops();
+  const { data: stops = [], isLoading, error, refetch } = useStopRegistry();
   const deactivateMutation = useDeactivateStop();
   const { showSuccess, showError } = useToast();
 
@@ -83,6 +83,12 @@ export const StopsPage: React.FC = () => {
         return <Badge variant="neutral">{status}</Badge>;
     }
   };
+
+  if (error && !stops.length) return <section className="space-y-3">
+    <h2 className="text-xl font-semibold">Could not load stops</h2>
+    <p role="alert" className="text-sm text-rose-600">{error.message}</p>
+    <Button onClick={() => void refetch()}>Retry</Button>
+  </section>;
 
   return (
     <div className="space-y-8 animate-fadeIn pb-12">

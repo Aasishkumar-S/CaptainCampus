@@ -7,12 +7,18 @@ import helmet from 'helmet';
 import { Server as SocketIOServer } from 'socket.io';
 
 // Initialize Firebase Admin SDK
-import './config/firebase';
+import { db } from './config/firebase';
+import { secureRequest, staging, safetyRequest } from './config/pilot';
+import { monitorPilot, pilotOpen } from './services/pilotControl';
+import { pilotAccess } from './middleware/pilot';
 
 import { requestLogger } from './middleware/requestLogger';
-import { defaultLimiter } from './middleware/rateLimiter';
-import { errorHandler } from './middleware/errorHandler';
+import { defaultLimiter, locationIpLimiter } from './middleware/rateLimiter';
+import { AppError, errorHandler } from './middleware/errorHandler';
 import apiRouter from './routes';
+import { startTransitLocationFeed } from './utils/transitLocations';
+import { attachTrackingSockets } from './services/trackingSockets';
+import { startArrivalAlerts } from './services/arrivalAlerts';
 
 const app = express();
 const server = http.createServer(app);
@@ -20,6 +26,9 @@ const server = http.createServer(app);
 // Configure Socket.IO
 const corsOrigin = process.env.CORS_ORIGIN || 'http://localhost:5173';
 const io = new SocketIOServer(server, {
+  ...(staging ? { transports: ['websocket'] as ['websocket'],
+    allowRequest: (req: http.IncomingMessage, cb: (reason: string | null, allowed: boolean) => void) =>
+      cb(null, secureRequest(req) && pilotOpen()) } : {}),
   cors: {
     origin: corsOrigin.split(','),
     methods: ['GET', 'POST'],
@@ -27,29 +36,26 @@ const io = new SocketIOServer(server, {
   },
 });
 
-io.on('connection', (socket) => {
-  console.log(`[Socket.IO] Client connected: ${socket.id}`);
-
-  // Allow clients to join bus-specific tracking rooms
-  socket.on('subscribe:bus', (busId: string) => {
-    if (busId) {
-      socket.join(`bus:${busId}`);
-    }
-  });
-
-  socket.on('unsubscribe:bus', (busId: string) => {
-    if (busId) {
-      socket.leave(`bus:${busId}`);
-    }
-  });
-
-  socket.on('disconnect', () => {
-    console.log(`[Socket.IO] Client disconnected: ${socket.id}`);
-  });
+const stopTransitFeed = staging ? () => {} : startTransitLocationFeed();
+const stopSocketFeed = attachTrackingSockets(io);
+const arrivalAlerts = staging ? undefined : startArrivalAlerts();
+let stopPilotFeed: (() => void) | undefined;
+const closePilot = () => {
+  io.disconnectSockets(true);
+  stopPilotFeed?.();
+};
+const stopMonitoring = monitorPilot(db, closePilot, () => {
+  const stop = startTransitLocationFeed();
+  const worker = startArrivalAlerts();
+  stopPilotFeed = () => { worker.stop(); stop(); };
+});
+server.once('close', () => {
+  stopMonitoring(); stopPilotFeed?.(); arrivalAlerts?.stop(); stopTransitFeed(); stopSocketFeed();
 });
 
 // Security and standard middlewares
 app.use(helmet());
+if (staging) app.use(pilotAccess);
 app.use(
   cors({
     origin: corsOrigin.split(','),
@@ -61,12 +67,16 @@ app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
 
 // Rate limiting on API routes
-app.use('/api', defaultLimiter);
+app.use('/api', (req, res, next) => {
+  if (staging && safetyRequest(req.method, req.originalUrl.split('?')[0])) return next();
+  return defaultLimiter(req, res, next);
+}, locationIpLimiter);
 
 // Mount main API v1 router
 app.use('/api/v1', apiRouter);
 
 // Central error handler
+app.use((_req, _res, next) => next(new AppError('API endpoint not found', 404, 'ENDPOINT_NOT_FOUND')));
 app.use(errorHandler);
 
 // Global unhandled error handlers

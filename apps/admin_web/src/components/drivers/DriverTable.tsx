@@ -10,6 +10,7 @@ export interface DriverTableProps {
   isLoading: boolean;
   onEdit: (driver: Driver) => void;
   onDeactivate: (driver: Driver) => void;
+  onManage: (driver: Driver) => void;
 }
 
 export const DriverTable: React.FC<DriverTableProps> = ({
@@ -17,6 +18,7 @@ export const DriverTable: React.FC<DriverTableProps> = ({
   isLoading,
   onEdit,
   onDeactivate,
+  onManage,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -190,9 +192,11 @@ export const DriverTable: React.FC<DriverTableProps> = ({
                     </td>
                     <td className="py-4 px-4">
                       {getStatusBadge(driver.status)}
+                      <div className="mt-1 text-xs text-slate-500">{driver.authUid ? 'Account linked' : 'No driver account'}</div>
                     </td>
                     <td className="py-4 px-4 text-right">
                       <div className="flex items-center justify-end gap-1.5">
+                        <button type="button" className="rounded-lg px-2 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-50 dark:text-indigo-300" onClick={() => onManage(driver)}>Manage access</button>
                         <button
                           type="button"
                           onClick={() => onEdit(driver)}
@@ -203,9 +207,9 @@ export const DriverTable: React.FC<DriverTableProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onDeactivate(driver)}
+                          onClick={() => driver.authUid ? onManage(driver) : onDeactivate(driver)}
                           className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 dark:text-slate-400 dark:hover:text-rose-400 transition-colors"
-                          title="Deactivate Driver"
+                          title={driver.authUid ? "Manage account suspension" : "Deactivate Driver"}
                         >
                           <Ban className="w-4 h-4" />
                         </button>

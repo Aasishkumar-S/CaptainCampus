@@ -1,16 +1,30 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../config/firebase';
 import { verifyFirebaseToken } from '../middleware/auth';
-import { requireAdmin } from '../middleware/rbac';
+import { isAdminCatalog, requireAdmin, requireCatalogAccess } from '../middleware/rbac';
 import { asyncHandler, AppError } from '../middleware/errorHandler';
 import { successResponse } from '../utils/responseHelpers';
 import { writeAuditLog } from '../utils/auditLogger';
 import { createStopSchema, updateStopSchema } from '../validation/stopSchemas';
 import { COLLECTIONS, Stop } from '@captain-campus/shared_types';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'node:crypto';
+import { settingsRef } from './settings';
 
 const router = Router();
 
+async function applyStopUpdate(stopId: string, updates: Partial<Stop>) {
+  const ref = db.collection(COLLECTIONS.STOPS).doc(stopId);
+  return db.runTransaction(async (tx) => {
+    const existing = await tx.get(ref);
+    if (!existing.exists) throw new AppError('Stop not found.', 404, 'STOP_NOT_FOUND');
+    if (updates.status === 'inactive' && (await tx.get(settingsRef())).get('campus.stopId') === stopId) {
+      throw new AppError('Select a different canonical campus stop before deactivating this stop.', 409, 'CAMPUS_STOP_REQUIRED');
+    }
+    const before = existing.data() as Stop;
+    tx.update(ref, updates);
+    return { before, after: { ...before, ...updates } };
+  });
+}
 /**
  * GET /api/v1/stops
  * List all active stops.
@@ -18,15 +32,14 @@ const router = Router();
 router.get(
   '/',
   verifyFirebaseToken,
+  requireCatalogAccess,
   asyncHandler(async (req: Request, res: Response) => {
-    const stopsSnap = await db
-      .collection(COLLECTIONS.STOPS)
-      .where('status', 'in', ['active', 'temporary'])
-      .get();
+    const registry = db.collection(COLLECTIONS.STOPS);
+    const stopsSnap = await (isAdminCatalog(req) ? registry : registry.where('status', 'in', ['active', 'temporary'])).get();
 
     const stops: Stop[] = [];
     stopsSnap.forEach((doc) => {
-      stops.push(doc.data() as Stop);
+      stops.push({ ...doc.data(), stopId: doc.id } as Stop);
     });
 
     res.json(successResponse(stops));
@@ -64,7 +77,7 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const validatedData = createStopSchema.parse(req.body);
 
-    const stopId = uuidv4();
+    const stopId = randomUUID();
     const now = new Date().toISOString();
 
     const newStop: Stop = {
@@ -125,22 +138,12 @@ router.patch(
     const { stopId } = req.params;
     const validatedData = updateStopSchema.parse(req.body);
 
-    const stopRef = db.collection(COLLECTIONS.STOPS).doc(stopId);
-    const stopSnap = await stopRef.get();
-
-    if (!stopSnap.exists) {
-      throw new AppError(`Stop with ID '${stopId}' not found`, 404, 'STOP_NOT_FOUND');
-    }
-
-    const beforeData = stopSnap.data() as Stop;
     const updates: Partial<Stop> = {
       ...validatedData,
       updatedAt: new Date().toISOString(),
     };
 
-    await stopRef.update(updates);
-
-    const updatedDoc = (await stopRef.get()).data() as Stop;
+    const { before: beforeData, after: updatedDoc } = await applyStopUpdate(stopId, updates);
 
     await writeAuditLog({
       actorId: req.user!.uid,
@@ -168,20 +171,12 @@ router.delete(
   requireAdmin,
   asyncHandler(async (req: Request, res: Response) => {
     const { stopId } = req.params;
-    const stopRef = db.collection(COLLECTIONS.STOPS).doc(stopId);
-    const stopSnap = await stopRef.get();
-
-    if (!stopSnap.exists) {
-      throw new AppError(`Stop with ID '${stopId}' not found`, 404, 'STOP_NOT_FOUND');
-    }
-
-    const beforeData = stopSnap.data() as Stop;
     const updates = {
       status: 'inactive' as const,
       updatedAt: new Date().toISOString(),
     };
 
-    await stopRef.update(updates);
+    const { before: beforeData } = await applyStopUpdate(stopId, updates);
 
     await writeAuditLog({
       actorId: req.user!.uid,

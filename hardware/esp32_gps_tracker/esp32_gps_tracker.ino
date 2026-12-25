@@ -14,8 +14,7 @@
  *  1. Reads NMEA sentences (GPRMC / GPGGA) via TinyGPS++.
  *  2. Extracts Latitude, Longitude, Speed (km/h), Heading (course in degrees), and Satellites.
  *  3. Formats an authenticated JSON telemetry payload.
- *  4. Performs HTTP POST to `http://<server-ip>:4000/api/v1/telemetry/location`
- *     Header: `X-Device-Token: <GPS_DEVICE_SECRET>`
+ * 4. Sends certificate-validated HTTPS telemetry with a provisioned device token.
  */
 
 #include <WiFi.h>
@@ -23,18 +22,13 @@
 #include <HardwareSerial.h>
 #include <TinyGPS++.h>
 #include <ArduinoJson.h>
+#include <WiFiClientSecure.h>
+#include <sys/time.h>
 
-// ======================== Configuration ========================
-const char* WIFI_SSID     = "CAMPUS_SHUTTLE_WIFI";
-const char* WIFI_PASSWORD = "CampusTransportPassword2026";
-
-// Backend API Telemetry Endpoint
-const char* SERVER_URL    = "http://192.168.1.100:4000/api/v1/telemetry/location";
-const char* DEVICE_SECRET = "change_this_to_a_long_random_secret_in_production";
-
-// Vehicle & Hardware Identifiers
-const char* BUS_ID        = "bus-cc-01";
-const char* DEVICE_ID     = "ESP32-GPS-UNIT-01";
+#if !__has_include("gps_tracker_config.h")
+#error "Copy gps_tracker_config.example.h to the ignored gps_tracker_config.h and provision the device."
+#endif
+#include "gps_tracker_config.h"
 
 // GPS Pins (Serial2 on ESP32)
 static const int RXPin = 16;
@@ -95,12 +89,9 @@ void loop() {
     if (hasFix) {
       double lat = gps.location.lat();
       double lng = gps.location.lng();
-      double speed = gps.speed.kmh();
+      double speed = gps.speed.kmph();
       double heading = gps.course.deg();
       double hdop = gps.hdop.hdop();
-
-      Serial.printf("[GPS] Lat: %.6f, Lng: %.6f, Speed: %.1f km/h, Course: %.1f deg\n",
-                    lat, lng, speed, heading);
 
       sendTelemetry(lat, lng, speed, heading, hdop);
     } else {
@@ -111,7 +102,7 @@ void loop() {
 }
 
 void connectWiFi() {
-  Serial.printf("[WiFi] Connecting to %s", WIFI_SSID);
+  Serial.print("[WiFi] Connecting");
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
@@ -124,7 +115,7 @@ void connectWiFi() {
 
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("\n[WiFi] Connected successfully!");
-    Serial.printf("[WiFi] IP address: %s\n", WiFi.localIP().toString().c_str());
+    configTime(0, 0, NTP_SERVER);
     digitalWrite(LED_ERROR, LOW);
   } else {
     Serial.println("\n[WiFi] Connection timeout. Retrying in background...");
@@ -138,23 +129,53 @@ void sendTelemetry(double lat, double lng, double speedKmh, double headingDeg, d
     if (WiFi.status() != WL_CONNECTED) return;
   }
 
+  const String endpoint(SERVER_URL);
+  if (!endpoint.startsWith("https://") || TRUSTED_ROOT_CA[0] == '\0' || DEVICE_TOKEN[0] == '\0') {
+    Serial.println("[Telemetry] Secure device configuration is required.");
+    digitalWrite(LED_ERROR, HIGH);
+    return;
+  }
+
+  timeval utc = {};
+  // An unsynchronized ESP32 starts near the Unix epoch.
+  static const int64_t MIN_VALID_EPOCH_SECONDS = 1704067200;
+  if (gettimeofday(&utc, nullptr) != 0 || utc.tv_sec < MIN_VALID_EPOCH_SECONDS) {
+    Serial.println("[Telemetry] Waiting for a synchronized UTC clock.");
+    digitalWrite(LED_ERROR, HIGH);
+    return;
+  }
+  const uint64_t timestamp = uint64_t(utc.tv_sec) * 1000ULL + uint64_t(utc.tv_usec) / 1000ULL;
+
+  WiFiClientSecure tls;
+  tls.setCACert(TRUSTED_ROOT_CA);
   HTTPClient http;
-  http.begin(SERVER_URL);
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+  if (!http.begin(tls, endpoint)) {
+    Serial.println("[Telemetry] Unable to initialize HTTPS.");
+    digitalWrite(LED_ERROR, HIGH);
+    return;
+  }
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Device-Token", DEVICE_SECRET);
+  http.addHeader("X-Device-Token", DEVICE_TOKEN);
   http.addHeader("X-Device-Id", DEVICE_ID);
 
   // Prepare JSON Document
-  StaticJsonDocument<256> doc;
+  StaticJsonDocument<512> doc;
   doc["busId"]     = BUS_ID;
   doc["deviceId"]  = DEVICE_ID;
   doc["latitude"]  = lat;
   doc["longitude"] = lng;
   doc["speed"]     = speedKmh;
   doc["heading"]   = headingDeg;
-  doc["accuracy"]  = hdop * 3.0; // Approximation from HDOP to meters
+  if (isfinite(hdop) && hdop > 0) doc["accuracy"] = hdop * 3.0;
   doc["source"]    = "esp32";
-  doc["timestamp"] = (uint64_t)millis(); // Unix ms timestamp if NTP synced
+  doc["timestamp"] = timestamp;
+  if (doc.overflowed()) {
+    Serial.println("[Telemetry] Payload exceeded capacity.");
+    digitalWrite(LED_ERROR, HIGH);
+    http.end();
+    return;
+  }
 
   String jsonPayload;
   serializeJson(doc, jsonPayload);
@@ -162,7 +183,7 @@ void sendTelemetry(double lat, double lng, double speedKmh, double headingDeg, d
   int httpCode = http.POST(jsonPayload);
 
   if (httpCode == HTTP_CODE_OK || httpCode == HTTP_CODE_CREATED) {
-    Serial.printf("[HTTP 200] Telemetry transmitted successfully. Payload: %s\n", jsonPayload.c_str());
+    Serial.println("[Telemetry] Accepted.");
     digitalWrite(LED_TX_OK, HIGH);
     digitalWrite(LED_ERROR, LOW);
     delay(100);

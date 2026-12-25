@@ -1,6 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { X, Loader2, AlertCircle } from 'lucide-react';
+import { Loader2, AlertCircle } from 'lucide-react';
+import { FormDialog } from '@/components/ui/FormDialog';
 import type { Bus, BusStatus } from '@captain-campus/shared_types';
+import { useRef } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { apiClient } from '@/lib/api';
+import { useGpsDevices } from '@/hooks/useGpsDevices';
+import { trackingSourceLabels, type TrackingSource } from '@/lib/driverTracking';
 import { useCreateBus, useUpdateBus } from '@/hooks/useBuses';
 
 export interface BusFormModalProps {
@@ -19,6 +25,15 @@ export const BusFormModal: React.FC<BusFormModalProps> = ({
   const isEdit = Boolean(bus);
   const createMutation = useCreateBus();
   const updateMutation = useUpdateBus();
+  const cache = useQueryClient();
+  const [source, setSource] = useState<TrackingSource | 'legacy'>('unconfigured');
+  const [deviceId, setDeviceId] = useState('');
+  const [savedId, setSavedId] = useState<string | null>(null);
+  const [configuring, setConfiguring] = useState(false);
+  const saving = useRef(false);
+  const registry = useGpsDevices(isOpen && source === 'esp32');
+  const availableDevices = (registry.data ?? []).filter(device => device.enabled && device.deviceType === 'esp32' &&
+    (!device.assignedBusId || device.assignedBusId === (bus?.busId ?? savedId)) && (!bus?.gpsDeviceId || bus.gpsDeviceId === device.deviceId));
 
   const [busNumber, setBusNumber] = useState('');
   const [registrationNumber, setRegistrationNumber] = useState('');
@@ -47,12 +62,15 @@ export const BusFormModal: React.FC<BusFormModalProps> = ({
       setModel('');
       setYear('');
     }
+    setSource(bus ? bus.trackingSource ?? 'legacy' : 'unconfigured');
+    setDeviceId(bus?.gpsDeviceId ?? '');
+    setSavedId(null);
     setFormError(null);
   }, [bus, isOpen]);
 
   if (!isOpen) return null;
 
-  const isLoading = createMutation.isPending || updateMutation.isPending;
+  const isLoading = configuring || createMutation.isPending || updateMutation.isPending;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -84,57 +102,63 @@ export const BusFormModal: React.FC<BusFormModalProps> = ({
       year: year ? parseInt(year, 10) : undefined,
     };
 
+    const previous = bus ? bus.trackingSource ?? 'legacy' : 'unconfigured';
+    const shouldConfigure = source !== 'legacy' && source !== previous;
+    if (shouldConfigure && source === 'esp32' && !availableDevices.some(device => device.deviceId === deviceId)) {
+      setFormError('Select an enabled registered ESP32 device.'); return;
+    }
+    let registeredId = bus?.busId ?? savedId;
+    let detailsSaved = false;
+    saving.current = true; setConfiguring(true);
     try {
-      if (isEdit && bus) {
-        await updateMutation.mutateAsync({ busId: bus.busId, data: payload });
-      } else {
-        await createMutation.mutateAsync(payload);
+      if (registeredId) await updateMutation.mutateAsync({ busId: registeredId, data: payload });
+      else {
+        const result = await createMutation.mutateAsync(payload);
+        if (!result.data?.busId) throw new Error('Bus registration could not be confirmed. Check the registry before retrying.');
+        registeredId = result.data.busId;
+        setSavedId(registeredId);
       }
-      onSuccess();
-      onClose();
+      detailsSaved = true;
+      if (shouldConfigure && source === 'esp32' && registry.data?.find(device => device.deviceId === deviceId)?.assignedBusId !== registeredId) {
+        await apiClient.patch(`/admin/gps-devices/${deviceId}`, { assignedBusId: registeredId });
+      }
+      if (shouldConfigure) await apiClient.patch(`/admin/buses/${registeredId}/tracking-source`, { trackingSource: source });
+      await Promise.all([cache.invalidateQueries({ queryKey: ['buses'] }), cache.invalidateQueries({ queryKey: ['gps-devices'] })]);
+      onSuccess(); onClose();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'An error occurred while saving the bus.';
-      setFormError(msg);
-    }
+      setFormError(detailsSaved ? `Bus details were saved, but tracking configuration could not be confirmed. ${msg} Retry or reopen the saved bus.` : msg);
+      await Promise.all([cache.invalidateQueries({ queryKey: ['buses'] }), cache.invalidateQueries({ queryKey: ['gps-devices'] })]);
+    } finally { saving.current = false; setConfiguring(false); }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 overflow-y-auto animate-fadeIn">
-      {/* Backdrop */}
-      <div
-        className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm transition-opacity"
-        onClick={!isLoading ? onClose : undefined}
-      />
-
-      {/* Modal card */}
-      <div
-        role="dialog"
-        aria-modal="true"
-        className="relative bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-800 z-10 animate-scaleUp"
-      >
-        <div className="flex items-center justify-between pb-4 border-b border-slate-100 dark:border-slate-800">
-          <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-            {isEdit ? `Edit Bus ${bus?.busNumber}` : 'Add New Bus'}
-          </h3>
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={isLoading}
-            className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 rounded-lg transition-colors disabled:opacity-50"
-            aria-label="Close"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        {formError && (
-          <div className="mt-4 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900/60 flex items-start gap-2.5 text-xs text-rose-700 dark:text-rose-300">
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{formError}</span>
-          </div>
-        )}
-
-        <form onSubmit={handleSubmit} className="mt-5 space-y-4">
+    <FormDialog title={isEdit ? `Edit Bus ${bus?.busNumber}` : 'Add New Bus'} busy={isLoading} onClose={onClose}>
+      <form onSubmit={handleSubmit} className="flex min-h-0 flex-col">
+        <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4">
+          {formError && (
+            <div role="alert" className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900/60 flex items-start gap-2.5 text-xs text-rose-700 dark:text-rose-300">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{formError}</span>
+            </div>
+          )}
+          <label className="block text-xs font-semibold">Tracking source
+            <select className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 dark:bg-slate-800" value={source}
+              disabled={isLoading || !!bus?.currentTripId} onChange={e => setSource(e.target.value as TrackingSource | 'legacy')}>
+              {bus && !bus.trackingSource && <option value="legacy">Legacy / not migrated</option>}
+              {Object.entries(trackingSourceLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </label>
+          {bus?.currentTripId && <p className="text-xs text-slate-500">End the active trip before changing the tracking source.</p>}
+          {source === 'esp32' && <label className="block text-xs font-semibold">Registered ESP32 device
+            <select className="mt-1 w-full rounded-lg border border-slate-300 bg-white p-2 dark:bg-slate-800" value={deviceId} disabled={isLoading || !!bus?.currentTripId || bus?.trackingSource === 'esp32' || registry.isPending || registry.isError} onChange={e => setDeviceId(e.target.value)}>
+              <option value="">Select an enabled device</option>
+              {availableDevices.map(device => <option key={device.deviceId} value={device.deviceId}>{device.displayName}</option>)}
+            </select>
+            {registry.isError && <span role="alert">Device registry unavailable. Retry by reopening this form.</span>}
+            {registry.isSuccess && availableDevices.length === 0 && <span>Register or assign an enabled ESP32 in GPS Devices first.</span>}
+          </label>}
+          {source === 'mobile_gps' && <p className="text-xs text-slate-500">A paired, authorized driver must start the trip and confirm GPS readiness.</p>}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
@@ -237,27 +261,26 @@ export const BusFormModal: React.FC<BusFormModalProps> = ({
               />
             </div>
           </div>
-
-          <div className="mt-6 flex items-center justify-end gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
-            <button
-              type="button"
-              onClick={onClose}
-              disabled={isLoading}
-              className="px-4 py-2 text-sm font-medium rounded-lg text-slate-700 dark:text-slate-300 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 transition-colors disabled:opacity-50"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={isLoading}
-              className="inline-flex items-center justify-center px-4 py-2 text-sm font-medium rounded-lg shadow-sm text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 disabled:opacity-50"
-            >
-              {isLoading && <Loader2 className="w-4 h-4 mr-2 animate-spin text-current" />}
-              {isEdit ? 'Save Changes' : 'Create Bus'}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+        </div>
+        <div className="flex shrink-0 items-center justify-end gap-3 px-5 py-3 border-t border-slate-100 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={isLoading}
+            className="px-4 py-2 text-sm font-medium rounded-lg text-slate-700 dark:text-slate-300 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 transition-colors disabled:opacity-50"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={isLoading}
+            className="inline-flex items-center justify-center px-4 py-2 text-sm font-medium rounded-lg shadow-sm text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 disabled:opacity-50"
+          >
+            {isLoading && <Loader2 className="w-4 h-4 mr-2 animate-spin text-current" />}
+            {isEdit ? 'Save Changes' : 'Create Bus'}
+          </button>
+        </div>
+      </form>
+    </FormDialog>
   );
 };

@@ -1,0 +1,14 @@
+appId: com.captaincampus.student
+name: Notification unread badge and Mark all read
+---
+- runFlow: ../steps/home.yaml
+- assertVisible: '(?s)^2\nAlerts\nTab 4 of 5$'
+- tapOn: '(?s)^2\nAlerts\nTab 4 of 5$'
+- assertVisible: "Notifications"
+- assertVisible: "(?s)^Maestro Campus Notice.*"
+- assertVisible: "(?s)^Maestro Shuttle Notice.*"
+- tapOn: "Mark all read"
+- assertNotVisible: "Mark as read"
+- assertVisible: '(?s)(^Read$|.*\nRead$)'
+- tapOn: '(?s)^Home\nTab 1 of 5$'
+- assertVisible: '(?s)^Alerts\nTab 4 of 5$'

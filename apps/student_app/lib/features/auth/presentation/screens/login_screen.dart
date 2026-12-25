@@ -1,11 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import '../../../../core/constants/app_constants.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/widgets/common/custom_snackbar.dart';
 import '../../../../core/widgets/common/loading_overlay.dart';
+import '../../data/auth_feedback.dart';
 import '../providers/auth_provider.dart';
+import 'reset_password_dialog.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
@@ -30,53 +31,28 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   }
 
   Future<void> _handleLogin() async {
-    if (!_formKey.currentState!.validate()) return;
+    if (_isLoading || !_formKey.currentState!.validate()) return;
+    FocusScope.of(context).unfocus();
 
     setState(() => _isLoading = true);
     final email = _emailController.text.trim();
-    final password = _passwordController.text.trim();
+    final password = _passwordController.text;
 
-    final success = await ref
-        .read(authControllerProvider.notifier)
-        .signIn(email, password);
+    final success =
+        await ref.read(authControllerProvider.notifier).signIn(email, password);
 
+    if (!mounted) return;
     setState(() => _isLoading = false);
 
     if (success && mounted) {
       CustomSnackBar.showSuccess(context, 'Signed in successfully!');
-      context.go('/home/dashboard');
     } else if (mounted) {
       final authError = ref.read(authControllerProvider).error;
       CustomSnackBar.showError(
         context,
-        authError?.toString().replaceAll('Exception:', '').trim() ??
+        (authError == null ? null : studentAuthMessage(authError)) ??
             'Sign-in failed. Please verify credentials.',
       );
-    }
-  }
-
-  Future<void> _handleDemoLogin() async {
-    setState(() => _isLoading = true);
-    _emailController.text = 'student@campus.edu';
-    _passwordController.text = 'CampusPass123!';
-
-    // Attempt sign in or allow demo entry
-    final success = await ref
-        .read(authControllerProvider.notifier)
-        .signIn('student@campus.edu', 'CampusPass123!');
-
-    setState(() => _isLoading = false);
-
-    if (mounted) {
-      if (success) {
-        CustomSnackBar.showSuccess(context, 'Signed in as Demo Student!');
-        context.go('/home/dashboard');
-      } else {
-        // Fallback for demo when backend/firebase is unconfigured
-        CustomSnackBar.showInfo(
-            context, 'Entering Demo Mode (Offline Simulator Active)');
-        context.go('/home/dashboard');
-      }
     }
   }
 
@@ -90,7 +66,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         body: SafeArea(
           child: Center(
             child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 20.0),
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 24.0, vertical: 20.0),
               child: Form(
                 key: _formKey,
                 child: Column(
@@ -102,7 +80,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                       child: Container(
                         padding: const EdgeInsets.all(18),
                         decoration: BoxDecoration(
-                          color: AppColors.primaryContainer.withOpacity(0.6),
+                          color:
+                              AppColors.primaryContainer.withValues(alpha: 0.6),
                           shape: BoxShape.circle,
                         ),
                         child: const Icon(
@@ -152,16 +131,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                         hintText: 'student@college.edu',
                         prefixIcon: Icon(Icons.email_outlined, size: 20),
                       ),
-                      validator: (value) {
-                        if (value == null || value.trim().isEmpty) {
-                          return 'Please enter your email';
-                        }
-                        if (!RegExp(r'^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$')
-                            .hasMatch(value.trim())) {
-                          return 'Please enter a valid email address';
-                        }
-                        return null;
-                      },
+                      validator: validateStudentEmail,
                     ),
                     const SizedBox(height: 20),
 
@@ -180,7 +150,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                       obscureText: _obscurePassword,
                       decoration: InputDecoration(
                         hintText: 'Enter your password',
-                        prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
+                        prefixIcon:
+                            const Icon(Icons.lock_outline_rounded, size: 20),
                         suffixIcon: IconButton(
                           icon: Icon(
                             _obscurePassword
@@ -210,12 +181,19 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                     Align(
                       alignment: Alignment.centerRight,
                       child: TextButton(
-                        onPressed: () {
-                          CustomSnackBar.showInfo(
-                            context,
-                            'Please contact your campus transport office to reset your password.',
-                          );
-                        },
+                        onPressed: _isLoading
+                            ? null
+                            : () {
+                                final sendReset =
+                                    ref.read(passwordResetProvider);
+                                showDialog<void>(
+                                  context: context,
+                                  builder: (_) => ResetPasswordDialog(
+                                    initialEmail: _emailController.text.trim(),
+                                    sendReset: sendReset,
+                                  ),
+                                );
+                              },
                         child: const Text(
                           'Forgot Password?',
                           style: TextStyle(
@@ -230,38 +208,15 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
 
                     // Sign In Button
                     ElevatedButton(
-                      onPressed: _handleLogin,
+                      onPressed: _isLoading ? null : _handleLogin,
                       child: const Text('Sign In'),
                     ),
-
-                    // Demo Mode Quick Login
-                    if (AppConstants.demoModeAvailable) ...[
-                      const SizedBox(height: 16),
-                      OutlinedButton.icon(
-                        onPressed: _handleDemoLogin,
-                        icon: const Icon(Icons.bolt_rounded,
-                            color: AppColors.warning, size: 20),
-                        label: const Text(
-                          '[DEMO] Quick Access',
-                          style: TextStyle(
-                            color: AppColors.primary,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        style: OutlinedButton.styleFrom(
-                          side: BorderSide(
-                            color: AppColors.primary.withOpacity(0.3),
-                            width: 1.5,
-                          ),
-                        ),
-                      ),
-                    ],
 
                     const SizedBox(height: 24),
 
                     // Create Account Link
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                    Wrap(
+                      alignment: WrapAlignment.center,
                       children: [
                         const Text(
                           "Don't have an account? ",
@@ -285,14 +240,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                     ),
 
                     const SizedBox(height: 32),
-                    // Privacy Notice
-                    const Text(
-                      'By logging in, you agree to Captain Campus Terms & Privacy Policy.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: AppColors.textTertiary,
-                      ),
+                    TextButton(
+                      onPressed: () => context.push('/privacy'),
+                      child: const Text('Privacy information'),
                     ),
                     const SizedBox(height: 12),
                   ],

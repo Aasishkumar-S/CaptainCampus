@@ -2,6 +2,7 @@ import 'package:equatable/equatable.dart';
 
 class LiveLocationModel extends Equatable {
   final String? busId;
+  final String? routeId;
   final double latitude;
   final double longitude;
   final double? speed; // in km/h
@@ -13,25 +14,35 @@ class LiveLocationModel extends Equatable {
 
   const LiveLocationModel({
     this.busId,
+    this.routeId,
     required this.latitude,
     required this.longitude,
     this.speed,
     this.heading,
     this.accuracy,
-    this.source = 'simulator',
+    this.source = 'unknown',
     required this.timestamp,
     this.isStale = false,
   });
 
   bool get isSimulated => source.toLowerCase() == 'simulator';
 
-  factory LiveLocationModel.fromJson(Map<dynamic, dynamic> json, {String? defaultBusId}) {
-    final lat = (json['latitude'] as num?)?.toDouble() ?? 0.0;
-    final lng = (json['longitude'] as num?)?.toDouble() ?? 0.0;
+  factory LiveLocationModel.fromJson(Map<dynamic, dynamic> json,
+      {String? defaultBusId}) {
+    final lat = (json['latitude'] as num?)?.toDouble();
+    final lng = (json['longitude'] as num?)?.toDouble();
+    if (lat == null ||
+        lng == null ||
+        !lat.isFinite ||
+        !lng.isFinite ||
+        lat.abs() > 90 ||
+        lng.abs() > 180) {
+      throw const FormatException('Invalid bus location');
+    }
     final spd = (json['speed'] as num?)?.toDouble();
     final hdg = (json['heading'] as num?)?.toDouble();
     final acc = (json['accuracy'] as num?)?.toDouble();
-    final src = json['source'] as String? ?? 'simulator';
+    final src = json['source'] as String? ?? 'unknown';
     final id = json['busId'] as String? ?? defaultBusId;
 
     DateTime ts;
@@ -39,17 +50,16 @@ class LiveLocationModel extends Equatable {
     if (rawTs is int) {
       ts = DateTime.fromMillisecondsSinceEpoch(rawTs);
     } else if (rawTs is String) {
-      ts = DateTime.tryParse(rawTs) ?? DateTime.now();
+      ts = DateTime.parse(rawTs);
     } else {
-      ts = DateTime.now();
+      throw const FormatException('Missing bus location timestamp');
     }
 
-    // Default stale threshold: older than 3 minutes (180,000 ms)
-    final stale = (json['isStale'] as bool?) ??
-        (DateTime.now().difference(ts).inMilliseconds.abs() > 3 * 60 * 1000);
+    final stale = json['isStale'] as bool? ?? true;
 
     return LiveLocationModel(
       busId: id,
+      routeId: json['routeId'] as String?,
       latitude: lat,
       longitude: lng,
       speed: spd,
@@ -64,6 +74,7 @@ class LiveLocationModel extends Equatable {
   Map<String, dynamic> toJson() {
     return {
       if (busId != null) 'busId': busId,
+      if (routeId != null) 'routeId': routeId,
       'latitude': latitude,
       'longitude': longitude,
       'speed': speed,
@@ -77,6 +88,7 @@ class LiveLocationModel extends Equatable {
 
   LiveLocationModel copyWith({
     String? busId,
+    String? routeId,
     double? latitude,
     double? longitude,
     double? speed,
@@ -88,6 +100,7 @@ class LiveLocationModel extends Equatable {
   }) {
     return LiveLocationModel(
       busId: busId ?? this.busId,
+      routeId: routeId ?? this.routeId,
       latitude: latitude ?? this.latitude,
       longitude: longitude ?? this.longitude,
       speed: speed ?? this.speed,
@@ -102,6 +115,7 @@ class LiveLocationModel extends Equatable {
   @override
   List<Object?> get props => [
         busId,
+        routeId,
         latitude,
         longitude,
         speed,

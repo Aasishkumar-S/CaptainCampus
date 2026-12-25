@@ -1,7 +1,6 @@
 import 'package:equatable/equatable.dart';
 
 class MissedBusRecommendationModel extends Equatable {
-  final String type; // 'next_bus_same_stop' | 'alternative_stop_same_route' | 'alternative_route'
   final String busId;
   final String busNumber;
   final String routeId;
@@ -10,13 +9,10 @@ class MissedBusRecommendationModel extends Equatable {
   final String departureStopId;
   final String departureStopName;
   final int etaMinutes;
-  final DateTime? estimatedDepartureTime;
-  final int walkingDistanceMeters;
-  final int walkingMinutes;
   final String advice;
+  final bool simulated;
 
   const MissedBusRecommendationModel({
-    required this.type,
     required this.busId,
     required this.busNumber,
     required this.routeId,
@@ -25,72 +21,72 @@ class MissedBusRecommendationModel extends Equatable {
     required this.departureStopId,
     required this.departureStopName,
     required this.etaMinutes,
-    this.estimatedDepartureTime,
-    this.walkingDistanceMeters = 0,
-    this.walkingMinutes = 0,
     required this.advice,
+    this.simulated = false,
   });
 
-  bool get isSameStop => type == 'next_bus_same_stop';
-  bool get isWalkRequired => walkingDistanceMeters > 0;
-
   factory MissedBusRecommendationModel.fromJson(Map<String, dynamic> json) {
-    DateTime? depTime;
-    if (json['estimatedDepartureTime'] is String) {
-      depTime = DateTime.tryParse(json['estimatedDepartureTime'] as String);
-    }
-
     return MissedBusRecommendationModel(
-      type: json['type'] as String? ?? 'alternative_route',
-      busId: json['busId'] as String? ?? '',
-      busNumber: json['busNumber'] as String? ?? 'Shuttle',
-      routeId: json['routeId'] as String? ?? '',
-      routeCode: json['routeCode'] as String? ?? '',
-      routeName: json['routeName'] as String? ?? 'Campus Route',
-      departureStopId: json['departureStopId'] as String? ?? '',
-      departureStopName: json['departureStopName'] as String? ?? 'Nearby Stop',
-      etaMinutes: (json['etaMinutes'] as num?)?.toInt() ?? 5,
-      estimatedDepartureTime: depTime,
-      walkingDistanceMeters: (json['walkingDistanceMeters'] as num?)?.toInt() ?? 0,
-      walkingMinutes: (json['walkingMinutes'] as num?)?.toInt() ?? 0,
-      advice: json['advice'] as String? ?? 'Proceed to designated platform.',
+      busId: json['busId'] as String,
+      busNumber: json['busNumber'] as String,
+      routeId: json['routeId'] as String,
+      routeCode: json['routeCode'] as String,
+      routeName: json['routeName'] as String,
+      departureStopId: json['departureStopId'] as String,
+      departureStopName: json['departureStopName'] as String,
+      etaMinutes: (json['etaMinutes'] as num).toInt(),
+      advice: json['advice'] as String,
+      simulated: json['simulated'] == true,
     );
   }
 
   @override
   List<Object?> get props => [
-        type,
         busId,
         busNumber,
         routeId,
         routeCode,
+        routeName,
         departureStopId,
+        departureStopName,
         etaMinutes,
-        walkingDistanceMeters,
+        advice,
+        simulated,
       ];
 }
 
 class MissedBusResponseModel extends Equatable {
   final String originalStopId;
   final List<MissedBusRecommendationModel> recommendations;
+  final List<({String stopId, String name, int distanceMeters})> nearbyStops;
 
   const MissedBusResponseModel({
     required this.originalStopId,
     this.recommendations = const [],
+    this.nearbyStops = const [],
   });
 
   factory MissedBusResponseModel.fromJson(Map<String, dynamic> json) {
     final list = (json['recommendations'] as List<dynamic>?)
-            ?.map((e) => MissedBusRecommendationModel.fromJson(e as Map<String, dynamic>))
+            ?.map((e) => MissedBusRecommendationModel.fromJson(
+                e as Map<String, dynamic>))
             .toList() ??
         [];
 
     return MissedBusResponseModel(
-      originalStopId: json['originalStopId'] as String? ?? '',
+      originalStopId: json['originalStopId'] as String,
       recommendations: list,
+      nearbyStops: (json['nearbyStops'] as List?)
+              ?.map((value) => (
+                    stopId: value['stopId'] as String,
+                    name: value['name'] as String,
+                    distanceMeters: value['distanceMeters'] as int,
+                  ))
+              .toList() ??
+          [],
     );
   }
 
   @override
-  List<Object?> get props => [originalStopId, recommendations];
+  List<Object?> get props => [originalStopId, recommendations, nearbyStops];
 }

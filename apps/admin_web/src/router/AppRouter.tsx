@@ -1,8 +1,10 @@
 import React from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../hooks/useAuth';
 import { AdminLayout } from '../components/layout/AdminLayout';
 import { LoadingSpinner } from '../components/ui/LoadingSpinner';
+import { Button } from '../components/ui/Button';
+import { useToast } from '../components/ui/Toast';
 
 // Pages
 import { LoginPage } from '../pages/LoginPage';
@@ -25,39 +27,61 @@ interface ProtectedRouteProps {
   children: React.ReactNode;
 }
 
-const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children }) => {
-  const { user, isAdmin, isLoading } = useAuth();
-
-  if (isLoading) {
+function SessionGate({ children }: ProtectedRouteProps) {
+  const { status, error, retry, signOut } = useAuth();
+  const { showError } = useToast();
+  if (status === 'loading') {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-900">
         <LoadingSpinner size="lg" label="Authenticating session..." />
       </div>
     );
   }
-
-  if (!user || !isAdmin) {
-    return <Navigate to="/login" replace />;
+  if (status === 'offline' || status === 'retry' || status === 'unauthorized') {
+    return (
+      <main className="grid min-h-screen place-items-center bg-slate-50 p-6 dark:bg-slate-900">
+        <div className="space-y-4 text-center dark:text-slate-100">
+          <h1 className="text-xl font-semibold">Admin session</h1>
+          <p role="alert">{error}</p>
+          <div className="flex justify-center gap-3">
+            {status !== 'unauthorized' && <Button onClick={() => void retry()}>Retry</Button>}
+            <Button variant="outline" onClick={() => void signOut().catch(() => showError('Could not sign out. Try again.'))}>
+              Sign out
+            </Button>
+          </div>
+        </div>
+      </main>
+    );
   }
-
   return <>{children}</>;
+}
+
+const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children }) => {
+  const { status } = useAuth();
+  const location = useLocation();
+  if (status === 'signed-out') return <Navigate to="/login" replace state={{ from: location }} />;
+  return <SessionGate>{children}</SessionGate>;
+};
+
+function LoginRoute() {
+  const { status } = useAuth();
+  const location = useLocation();
+  if (status === 'authorized') {
+    const from = location.state?.from;
+    const validPath = typeof from?.pathname === 'string' && /^\/(?!\/)/.test(from.pathname) && from.pathname !== '/login';
+    return <Navigate to={validPath ? { pathname: from.pathname, search: from.search, hash: from.hash } : '/dashboard'} replace />;
+  }
+  return <SessionGate><LoginPage /></SessionGate>;
 };
 
 export const AppRouter: React.FC = () => {
-  const { user, isAdmin, isLoading } = useAuth();
 
   return (
     <Routes>
       {/* Public Login Route */}
       <Route
         path="/login"
-        element={
-          !isLoading && user && isAdmin ? (
-            <Navigate to="/dashboard" replace />
-          ) : (
-            <LoginPage />
-          )
-        }
+        element={<LoginRoute />}
       />
 
       {/* Protected Routes inside Admin Layout */}

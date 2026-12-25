@@ -10,6 +10,7 @@ const maxRequests = Number(process.env.RATE_LIMIT_MAX_REQUESTS) || 100;
 export const defaultLimiter = rateLimit({
   windowMs,
   max: maxRequests,
+  skip: req => isLocationRead(req),
   standardHeaders: true, // Return rate limit info in RateLimit-* headers
   legacyHeaders: false, // Disable X-RateLimit-* headers
   message: {
@@ -48,7 +49,7 @@ export const telemetryLimiter = rateLimit({
   max: 30,
   keyGenerator: (req: Request) => {
     return (
-      (req.headers['x-device-id'] as string) ||
+      (req.deviceId !== 'device_secret_auth' ? req.deviceId : undefined) ||
       (req.body && req.body.busId ? String(req.body.busId) : req.ip || 'unknown')
     );
   },
@@ -63,3 +64,14 @@ export const telemetryLimiter = rateLimit({
     timestamp: new Date().toISOString(),
   },
 });
+
+
+// A separate bounded IP budget accommodates a shared campus Wi-Fi exit for initial
+// snapshots and occasional fallback. The authenticated UID budget is applied on the route.
+export function isLocationRead(req: Request) {
+  return req.method === 'GET' && /^\/v1\/(?:transit\/locations|buses\/[A-Za-z0-9_-]+\/location)\/?$/.test(req.path);
+}
+export const locationIpLimiter = rateLimit({ windowMs: 60_000, max: 1200, standardHeaders: true, legacyHeaders: false,
+  skip: req => !isLocationRead(req) });
+export const locationViewerLimiter = rateLimit({ windowMs: 60_000, max: 12, standardHeaders: true, legacyHeaders: false,
+  keyGenerator: req => req.user!.uid });

@@ -12,9 +12,10 @@
   },
   "dependencies": {
     "@captain-campus/shared_types": "*",
+    "@firebase/database-compat": "2.1.7",
+    "@firebase/database-types": "1.0.22",
     "dotenv": "^16.4.5",
-    "firebase-admin": "^12.2.0",
-    "uuid": "^10.0.0"
+    "firebase-admin": "14.7.0"
   },
   "devDependencies": {
     "@types/node": "^20.14.10",

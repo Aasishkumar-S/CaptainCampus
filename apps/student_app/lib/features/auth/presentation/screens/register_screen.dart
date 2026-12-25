@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/widgets/common/custom_snackbar.dart';
 import '../../../../core/widgets/common/loading_overlay.dart';
+import '../../data/auth_feedback.dart';
 import '../providers/auth_provider.dart';
 
 class RegisterScreen extends ConsumerStatefulWidget {
@@ -36,29 +37,30 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
   }
 
   Future<void> _handleRegister() async {
-    if (!_formKey.currentState!.validate()) return;
+    if (_isLoading || !_formKey.currentState!.validate()) return;
+    FocusScope.of(context).unfocus();
 
     setState(() => _isLoading = true);
 
     final success = await ref.read(authControllerProvider.notifier).signUp(
           email: _emailController.text.trim(),
-          password: _passwordController.text.trim(),
+          password: _passwordController.text,
           name: _nameController.text.trim(),
           studentId: _studentIdController.text.trim().isEmpty
               ? null
               : _studentIdController.text.trim(),
         );
 
+    if (!mounted) return;
     setState(() => _isLoading = false);
 
     if (success && mounted) {
       CustomSnackBar.showSuccess(context, 'Account created successfully!');
-      context.go('/home/dashboard');
     } else if (mounted) {
       final authError = ref.read(authControllerProvider).error;
       CustomSnackBar.showError(
         context,
-        authError?.toString().replaceAll('Exception:', '').trim() ??
+        (authError == null ? null : studentAuthMessage(authError)) ??
             'Registration failed. Please check details.',
       );
     }
@@ -74,13 +76,15 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
         appBar: AppBar(
           leading: IconButton(
             icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
-            onPressed: () => context.go('/login'),
+            onPressed: _isLoading ? null : () => context.go('/login'),
           ),
           title: const Text('Create Account'),
         ),
         body: SafeArea(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 12.0),
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            padding:
+                const EdgeInsets.symmetric(horizontal: 24.0, vertical: 12.0),
             child: Form(
               key: _formKey,
               child: Column(
@@ -152,16 +156,7 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
                       hintText: 'jane.doe@campus.edu',
                       prefixIcon: Icon(Icons.email_outlined, size: 20),
                     ),
-                    validator: (value) {
-                      if (value == null || value.trim().isEmpty) {
-                        return 'Please enter your email';
-                      }
-                      if (!RegExp(r'^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$')
-                          .hasMatch(value.trim())) {
-                        return 'Please enter a valid email address';
-                      }
-                      return null;
-                    },
+                    validator: validateStudentEmail,
                   ),
                   const SizedBox(height: 18),
 
@@ -201,7 +196,8 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
                     obscureText: _obscurePassword,
                     decoration: InputDecoration(
                       hintText: 'At least 8 characters',
-                      prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
+                      prefixIcon:
+                          const Icon(Icons.lock_outline_rounded, size: 20),
                       suffixIcon: IconButton(
                         icon: Icon(
                           _obscurePassword
@@ -243,7 +239,8 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
                     obscureText: _obscureConfirmPassword,
                     decoration: InputDecoration(
                       hintText: 'Re-enter your password',
-                      prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
+                      prefixIcon:
+                          const Icon(Icons.lock_outline_rounded, size: 20),
                       suffixIcon: IconButton(
                         icon: Icon(
                           _obscureConfirmPassword
@@ -258,28 +255,21 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
                         },
                       ),
                     ),
-                    validator: (value) {
-                      if (value == null || value.isEmpty) {
-                        return 'Please confirm your password';
-                      }
-                      if (value != _passwordController.text) {
-                        return 'Passwords do not match';
-                      }
-                      return null;
-                    },
+                    validator: (value) => validatePasswordConfirmation(
+                        value, _passwordController.text),
                   ),
                   const SizedBox(height: 28),
 
                   // Create Account Button
                   ElevatedButton(
-                    onPressed: _handleRegister,
+                    onPressed: _isLoading ? null : _handleRegister,
                     child: const Text('Create Account'),
                   ),
                   const SizedBox(height: 20),
 
                   // Back to Login Link
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
+                  Wrap(
+                    alignment: WrapAlignment.center,
                     children: [
                       const Text(
                         'Already have an account? ',
@@ -303,13 +293,9 @@ class _RegisterScreenState extends ConsumerState<RegisterScreen> {
                   ),
                   const SizedBox(height: 24),
 
-                  const Text(
-                    'By tapping "Create Account", you agree to our Terms of Service and Privacy Policy.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: AppColors.textTertiary,
-                    ),
+                  TextButton(
+                    onPressed: () => context.push('/privacy'),
+                    child: const Text('Privacy information'),
                   ),
                   const SizedBox(height: 16),
                 ],

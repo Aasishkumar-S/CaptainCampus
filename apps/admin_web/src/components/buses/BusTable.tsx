@@ -1,3 +1,4 @@
+import { trackingSourceLabel } from '@/lib/driverTracking';
 
 import React, { useState, useMemo } from 'react';
 import {
@@ -207,6 +208,7 @@ export const BusTable: React.FC<BusTableProps> = ({
 
                       <td className="py-4 px-4">
                         {getStatusBadge(bus.status)}
+                        <div className="mt-1 text-xs text-slate-500">{trackingSourceLabel(bus.trackingSource)}</div>
                       </td>
 
                       <td className="py-4 px-4 text-right">

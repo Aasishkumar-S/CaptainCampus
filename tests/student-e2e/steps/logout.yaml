@@ -1,0 +1,15 @@
+appId: com.captaincampus.student
+---
+- tapOn: '(?s)^Profile\nTab 5 of 5$'
+- scrollUntilVisible:
+    element:
+      text: "(?i)^sign out$"
+    direction: DOWN
+- tapOn: "(?i)^sign out$"
+- assertVisible: "Cancel"
+- tapOn:
+    text: "(?i)^sign out$"
+    rightOf: "Cancel"
+- extendedWaitUntil:
+    visible: "Welcome Back"
+    timeout: 15000

@@ -1,6 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
 import { ZodError } from 'zod';
-import { ApiResponse } from '@captain-campus/shared_types';
 
 /**
  * Custom application error with HTTP status code and application code
@@ -35,12 +34,16 @@ export const asyncHandler = (
  * Unified Express error handling middleware
  */
 export const errorHandler = (
-  err: Error | AppError | ZodError | any,
+  err: unknown,
   req: Request,
   res: Response,
   next: NextFunction
 ): void => {
-  const isDev = process.env.NODE_ENV === 'development';
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const failure = err as { code?: unknown; status?: number; statusCode?: number; type?: string } | null;
 
   // 1. AppError
   if (err instanceof AppError) {
@@ -48,8 +51,8 @@ export const errorHandler = (
       success: false,
       error: {
         code: err.code,
-        message: err.message,
-        ...(err.details ? { details: err.details } : {}),
+        message: err.statusCode < 500 ? err.message : 'Internal server error occurred',
+        ...(err.statusCode < 500 && err.details ? { details: err.details } : {}),
       },
       timestamp: new Date().toISOString(),
     });
@@ -58,10 +61,12 @@ export const errorHandler = (
 
   // 2. Zod Validation Error
   if (err instanceof ZodError) {
-    const fieldErrors = err.errors.map((e) => ({
+    const fieldErrors = err.issues.map((e) => ({
       field: e.path.join('.'),
       message: e.message,
-      rule: e.code,
+      rule: e.code === 'invalid_format' ? 'invalid_string'
+        : e.code === 'invalid_value' ? (e.values.length === 1 ? 'invalid_literal' : 'invalid_enum_value')
+        : e.code,
     }));
 
     res.status(400).json({
@@ -77,11 +82,11 @@ export const errorHandler = (
   }
 
   // 3. Firebase Auth Errors
-  if (err?.code && typeof err.code === 'string' && err.code.startsWith('auth/')) {
+  if (typeof failure?.code === 'string' && failure.code.startsWith('auth/')) {
     let statusCode = 401;
     let message = 'Authentication failed';
 
-    switch (err.code) {
+    switch (failure.code) {
       case 'auth/id-token-expired':
         message = 'Firebase ID token has expired';
         break;
@@ -100,14 +105,20 @@ export const errorHandler = (
         message = 'User account is disabled';
         statusCode = 403;
         break;
+      case 'auth/internal-error':
+      case 'auth/network-request-failed':
+      case 'auth/too-many-requests':
+        message = 'Authentication service temporarily unavailable';
+        statusCode = 503;
+        break;
       default:
-        message = err.message || 'Authentication error';
+        break;
     }
 
     res.status(statusCode).json({
       success: false,
       error: {
-        code: err.code,
+        code: failure.code,
         message,
       },
       timestamp: new Date().toISOString(),
@@ -116,17 +127,20 @@ export const errorHandler = (
   }
 
   // 4. Default Unknown Internal Server Error
-  const statusCode = err.status || err.statusCode || 500;
-  const message = isDev || statusCode < 500 ? err.message : 'Internal server error occurred';
-
-  console.error('[Unhandled Error]:', err);
+  const candidateStatus = failure?.status ?? failure?.statusCode ?? 500;
+  const statusCode = Number.isInteger(candidateStatus) && candidateStatus >= 400 && candidateStatus <= 599
+    ? candidateStatus : 500;
+  const malformedJson = failure?.type === 'entity.parse.failed' && statusCode === 400;
+  const message = malformedJson ? 'Request body must contain valid JSON'
+    : statusCode === 413 ? 'Request body is too large'
+    : statusCode < 500 ? 'Request could not be processed' : 'Internal server error occurred';
+  if (statusCode >= 500) console.error('[Unhandled API error]', req.method, statusCode);
 
   res.status(statusCode).json({
     success: false,
     error: {
-      code: err.code || 'INTERNAL_SERVER_ERROR',
+      code: malformedJson ? 'INVALID_JSON' : statusCode < 500 ? 'REQUEST_ERROR' : 'INTERNAL_SERVER_ERROR',
       message,
-      ...(isDev && err.stack ? { details: err.stack } : {}),
     },
     timestamp: new Date().toISOString(),
   });

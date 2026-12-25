@@ -1,6 +1,24 @@
 {
   "indexes": [
     {
+      "collectionGroup": "users",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "role", "order": "ASCENDING" },
+        { "fieldPath": "preferredRouteId", "order": "ASCENDING" },
+        { "fieldPath": "preferredStopId", "order": "ASCENDING" },
+        { "fieldPath": "notificationPreferences.pushConsent", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "arrivalAlertDeliveries",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "state", "order": "ASCENDING" },
+        { "fieldPath": "nextAttemptAt", "order": "ASCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "trips",
       "queryScope": "COLLECTION",
       "fields": [

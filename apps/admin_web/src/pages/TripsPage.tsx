@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useDeferredValue } from 'react';
 import {
   CalendarClock,
   Plus,
@@ -14,21 +14,33 @@ import {
   Clock,
 } from 'lucide-react';
 import type { Trip, TripStatus } from '@captain-campus/shared_types';
-import { useTrips, useStartTrip, useEndTrip, useCancelTrip, useCreateTrip } from '@/hooks/useTrips';
+import { useTripPage, useStartTrip, useEndTrip, useCancelTrip, useCreateTrip } from '@/hooks/useTrips';
 import { useBuses } from '@/hooks/useBuses';
 import { useDrivers } from '@/hooks/useDrivers';
-import { useRoutes } from '@/hooks/useRoutes';
+import { useRouteRegistry } from '@/hooks/useRoutes';
+import { FormDialog } from '@/components/ui/FormDialog';
 import { useToast } from '@/components/ui/Toast';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Skeleton } from '@/components/ui/Skeleton';
+import { useOpenFromShortcut } from '@/hooks/useOpenFromShortcut';
 
 export const TripsPage: React.FC = () => {
-  const { data: trips = [], isLoading, refetch } = useTrips();
-  const { data: buses = [] } = useBuses();
-  const { data: drivers = [] } = useDrivers();
-  const { data: routes = [] } = useRoutes();
+  const [selectedFilter, setSelectedFilter] = useState<'all' | TripStatus>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const search = useDeferredValue(searchQuery.trim());
+  const { data: tripPage, isLoading, error: tripsError, refetch } = useTripPage({
+    status: selectedFilter === 'all' ? undefined : selectedFilter, search, page,
+  });
+  const trips = tripsError ? [] : tripPage?.items ?? [];
+  const { data: buses = [], error: busesError, isPending: busesPending } = useBuses();
+  const { data: drivers = [], error: driversError, isPending: driversPending } = useDrivers();
+  const { data: routes = [], error: routesError, isPending: routesPending } = useRouteRegistry();
+  const associationsError = busesError ?? driversError ?? routesError;
+  const associationsPending = busesPending || driversPending || routesPending;
+  const creating = React.useRef(false);
 
   const startTripMutation = useStartTrip();
   const endTripMutation = useEndTrip();
@@ -37,12 +49,9 @@ export const TripsPage: React.FC = () => {
 
   const { showSuccess, showError } = useToast();
 
-  // Status Filter
-  const [selectedFilter, setSelectedFilter] = useState<'all' | TripStatus>('all');
-  const [searchQuery, setSearchQuery] = useState('');
-
   // Modals
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  useOpenFromShortcut(setIsCreateModalOpen);
   const [isCancelModalOpen, setIsCancelModalOpen] = useState(false);
   const [tripToCancel, setTripToCancel] = useState<Trip | null>(null);
   const [cancelReason, setCancelReason] = useState('');
@@ -59,29 +68,6 @@ export const TripsPage: React.FC = () => {
   const busMap = useMemo(() => new Map(buses.map((b) => [b.busId, b])), [buses]);
   const driverMap = useMemo(() => new Map(drivers.map((d) => [d.driverId, d])), [drivers]);
   const routeMap = useMemo(() => new Map(routes.map((r) => [r.routeId, r])), [routes]);
-
-  // Filtered trips
-  const filteredTrips = useMemo(() => {
-    return trips.filter((t) => {
-      if (selectedFilter !== 'all' && t.status !== selectedFilter) {
-        return false;
-      }
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase().trim();
-        const busNum = busMap.get(t.busId)?.busNumber.toLowerCase() || '';
-        const driverName = driverMap.get(t.driverId)?.name.toLowerCase() || '';
-        const routeName = routeMap.get(t.routeId)?.routeName.toLowerCase() || '';
-        const routeCode = routeMap.get(t.routeId)?.routeCode.toLowerCase() || '';
-        return (
-          busNum.includes(q) ||
-          driverName.includes(q) ||
-          routeName.includes(q) ||
-          routeCode.includes(q)
-        );
-      }
-      return true;
-    });
-  }, [trips, selectedFilter, searchQuery, busMap, driverMap, routeMap]);
 
   const handleStart = async (tripId: string) => {
     try {
@@ -127,33 +113,44 @@ export const TripsPage: React.FC = () => {
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (creating.current || associationsPending || associationsError) return;
     setCreateFormError(null);
 
-    if (!newBusId) {
+    if (!busMap.has(newBusId)) {
       setCreateFormError('Please select a bus.');
       return;
     }
-    if (!newDriverId) {
+    if (!driverMap.has(newDriverId)) {
       setCreateFormError('Please select a driver.');
       return;
     }
-    if (!newRouteId) {
+    if (!routeMap.has(newRouteId)) {
       setCreateFormError('Please select a route.');
       return;
     }
-    if (!newScheduledStart) {
+    if (driverMap.get(newDriverId)?.currentBusId !== newBusId) {
+      setCreateFormError('Select a driver assigned to this bus.');
+      return;
+    }
+    if (busMap.get(newBusId)?.currentRouteId !== newRouteId) {
+      setCreateFormError('Select the route assigned to this bus.');
+      return;
+    }
+    const scheduledStart = new Date(newScheduledStart);
+    if (!Number.isFinite(scheduledStart.getTime())) {
       setCreateFormError('Scheduled start time is required.');
       return;
     }
 
+    creating.current = true;
     try {
       await createTripMutation.mutateAsync({
-  busId: newBusId,
-  driverId: newDriverId,
-  routeId: newRouteId,
-  scheduledStart: new Date(newScheduledStart).toISOString(),
-  notes: newNotes.trim() || undefined,
-});
+        busId: newBusId,
+        driverId: newDriverId,
+        routeId: newRouteId,
+        scheduledStart: scheduledStart.toISOString(),
+        notes: newNotes.trim() || undefined,
+      });
       showSuccess('Scheduled trip created successfully.');
       setIsCreateModalOpen(false);
       setNewBusId('');
@@ -161,10 +158,10 @@ export const TripsPage: React.FC = () => {
       setNewRouteId('');
       setNewScheduledStart('');
       setNewNotes('');
-      refetch();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to create trip.';
-      setCreateFormError(msg);
+    } catch (failure) {
+      setCreateFormError(failure instanceof Error ? failure.message : 'Failed to create trip.');
+    } finally {
+      creating.current = false;
     }
   };
 
@@ -223,7 +220,7 @@ export const TripsPage: React.FC = () => {
           ).map((tab) => (
             <button
               key={tab.key}
-              onClick={() => setSelectedFilter(tab.key)}
+              onClick={() => { setSelectedFilter(tab.key); setPage(1); }}
               className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-all whitespace-nowrap ${
                 selectedFilter === tab.key
                   ? 'bg-white dark:bg-slate-700 text-indigo-600 dark:text-white shadow-sm'
@@ -241,7 +238,9 @@ export const TripsPage: React.FC = () => {
             type="text"
             placeholder="Search by bus, driver, route..."
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            maxLength={120}
+            aria-label="Search trips"
+            onChange={(e) => { setSearchQuery(e.target.value); setPage(1); }}
             className="w-full pl-9 pr-3 py-2 text-sm rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
           />
         </div>
@@ -273,7 +272,7 @@ export const TripsPage: React.FC = () => {
                     <td className="py-4 px-4 text-right"><Skeleton className="h-8 w-20 ml-auto rounded-lg" /></td>
                   </tr>
                 ))
-              ) : filteredTrips.length === 0 ? (
+              ) : trips.length === 0 && !tripsError ? (
                 <tr>
                   <td colSpan={6} className="py-12 px-4">
                     <EmptyState
@@ -284,13 +283,14 @@ export const TripsPage: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                filteredTrips.map((trip) => {
+                trips.map((trip) => {
                   const bus = busMap.get(trip.busId);
                   const driver = driverMap.get(trip.driverId);
                   const route = routeMap.get(trip.routeId);
 
                   const startFormatted = trip.scheduledStart
                     ? new Date(trip.scheduledStart).toLocaleString('en-GB', {
+                        timeZone: 'Asia/Kolkata',
                         day: '2-digit',
                         month: 'short',
                         hour: '2-digit',
@@ -309,12 +309,12 @@ export const TripsPage: React.FC = () => {
                       <td className="py-4 px-4 font-semibold text-slate-900 dark:text-white">
                         <div className="flex items-center gap-2">
                           <BusIcon className="w-4 h-4 text-indigo-500" />
-                          <span>{bus?.busNumber || trip.busId}</span>
+                          <span>{bus?.busNumber || 'Bus unavailable'}</span>
                         </div>
                       </td>
                       <td className="py-4 px-4">
                         <div className="font-medium text-slate-900 dark:text-white">
-                          {route?.routeName || trip.routeId}
+                          {route?.routeName || 'Route unavailable'}
                         </div>
                         {route?.routeCode && (
                           <div className="text-xs text-slate-400 font-mono">
@@ -323,17 +323,19 @@ export const TripsPage: React.FC = () => {
                         )}
                       </td>
                       <td className="py-4 px-4 text-slate-600 dark:text-slate-300">
-                        {driver?.name || trip.driverId}
+                        {driver?.name || 'Driver unavailable'}
+                        {bus?.trackingSource === 'mobile_gps' && <div className="text-xs text-slate-500">Mobile GPS - {isInProgress ? 'Driver controls tracking' : 'Driver permission required'}</div>}
                       </td>
                       <td className="py-4 px-4">
                         {getStatusBadge(trip.status)}
                       </td>
                       <td className="py-4 px-4 text-slate-600 dark:text-slate-300 text-xs font-mono">
-                        {startFormatted}
+                        {startFormatted === 'N/A' ? startFormatted : `${startFormatted} IST`}
                       </td>
                       <td className="py-4 px-4 text-right">
                         <div className="flex items-center justify-end gap-1.5">
-                          {isScheduled && (
+                          {isScheduled && (bus?.trackingSource === 'mobile_gps' || driver?.authUid) && <span className="text-xs text-slate-500">Driver starts trip</span>}
+                          {isScheduled && bus && bus.trackingSource !== 'mobile_gps' && driver && !driver.authUid && (
                             <button
                               type="button"
                               onClick={() => handleStart(trip.tripId)}
@@ -348,13 +350,13 @@ export const TripsPage: React.FC = () => {
                           {isInProgress && (
                             <button
                               type="button"
-                              onClick={() => handleEnd(trip.tripId)}
+                              onClick={() => { if ((!driver?.authUid && bus?.trackingSource !== 'mobile_gps') || window.confirm('End this trip as an administrative override? Tracking will stop.')) void handleEnd(trip.tripId); }}
                               disabled={endTripMutation.isPending}
                               className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg text-slate-700 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200 transition-colors"
-                              title="End Trip"
+                              title={(driver?.authUid || bus?.trackingSource === 'mobile_gps') ? 'Emergency End Trip' : 'End Trip'}
                             >
                               <Square className="w-3.5 h-3.5 fill-current" />
-                              End
+                              {(driver?.authUid || bus?.trackingSource === 'mobile_gps') ? 'Emergency End' : 'End'}
                             </button>
                           )}
                           {(isScheduled || isInProgress) && (
@@ -380,46 +382,39 @@ export const TripsPage: React.FC = () => {
         </div>
       </div>
 
+      {tripPage && !tripsError && (page > 1 || tripPage.hasMore) && <div className="flex flex-wrap items-center justify-between gap-2">
+        <Button variant="outline" disabled={page === 1} onClick={() => setPage(page - 1)}>Previous</Button>
+        <span className="text-sm">Page {page} · {tripPage.total} trips</span>
+        <Button variant="outline" disabled={!tripPage.hasMore} onClick={() => setPage(page + 1)}>Next</Button>
+      </div>}
+      {tripsError && <div role="alert" className="flex items-center gap-3 text-sm text-rose-600">
+        <span>{tripsError.message}</span><Button onClick={() => void refetch()}>Retry</Button>
+      </div>}
       {/* Create Trip Modal */}
       {isCreateModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 overflow-y-auto animate-fadeIn">
-          <div
-            className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm transition-opacity"
-            onClick={() => !createTripMutation.isPending && setIsCreateModalOpen(false)}
-          />
-          <div className="relative bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full max-h-[calc(100vh-3rem)] overflow-y-auto p-6 shadow-2xl border border-slate-200 dark:border-slate-800 z-10 animate-scaleUp">
-            <div className="flex items-center justify-between pb-4 border-b border-slate-100 dark:border-slate-800">
-              <h3 className="text-lg font-bold text-slate-900 dark:text-white">
-                Create Scheduled Trip
-              </h3>
-              <button
-                onClick={() => setIsCreateModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 rounded-lg"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {createFormError && (
-              <div className="mt-4 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900/60 flex items-start gap-2 text-xs text-rose-700 dark:text-rose-300">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{createFormError}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleCreateSubmit} className="mt-5 space-y-4">
+        <FormDialog title="Create Scheduled Trip" onClose={() => setIsCreateModalOpen(false)}
+          busy={createTripMutation.isPending}>
+          <form onSubmit={handleCreateSubmit} className="flex min-h-0 flex-col">
+            <div className="min-h-0 space-y-4 overflow-y-auto px-5 py-4">
+              {associationsPending && <p role="status">Loading buses, routes, and drivers…</p>}
+              {(createFormError || associationsError) && (
+                <p role="alert" className="rounded-xl bg-rose-50 p-3 text-sm text-rose-700 dark:bg-rose-950 dark:text-rose-200">
+                  {createFormError ?? associationsError?.message}
+                </p>
+              )}
               <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                <label htmlFor="trip-newBusId" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Bus <span className="text-rose-500">*</span>
                 </label>
                 <select
                   required
+                  id="trip-newBusId"
                   value={newBusId}
                   onChange={(e) => setNewBusId(e.target.value)}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
                   <option value="">Select bus...</option>
-                  {buses.map((b) => (
+                  {buses.filter((bus) => bus.status === 'active').map((b) => (
                     <option key={b.busId} value={b.busId}>
                       {b.busNumber} ({b.registrationNumber}) - {b.status}
                     </option>
@@ -428,17 +423,18 @@ export const TripsPage: React.FC = () => {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                <label htmlFor="trip-newDriverId" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Driver <span className="text-rose-500">*</span>
                 </label>
                 <select
                   required
+                  id="trip-newDriverId"
                   value={newDriverId}
                   onChange={(e) => setNewDriverId(e.target.value)}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
                   <option value="">Select driver...</option>
-                  {drivers.map((d) => (
+                  {drivers.filter((driver) => driver.status === 'active').map((d) => (
                     <option key={d.driverId} value={d.driverId}>
                       {d.name} ({d.phone}) - {d.status}
                     </option>
@@ -447,17 +443,18 @@ export const TripsPage: React.FC = () => {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                <label htmlFor="trip-newRouteId" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Route <span className="text-rose-500">*</span>
                 </label>
                 <select
                   required
+                  id="trip-newRouteId"
                   value={newRouteId}
                   onChange={(e) => setNewRouteId(e.target.value)}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
                   <option value="">Select route...</option>
-                  {routes.map((r) => (
+                  {routes.filter((route) => route.status === 'active').map((r) => (
                     <option key={r.routeId} value={r.routeId}>
                       [{r.routeCode}] {r.routeName} ({r.direction})
                     </option>
@@ -466,12 +463,13 @@ export const TripsPage: React.FC = () => {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                <label htmlFor="trip-newScheduledStart" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Scheduled Start Time <span className="text-rose-500">*</span>
                 </label>
                 <input
                   type="datetime-local"
                   required
+                  id="trip-newScheduledStart"
                   value={newScheduledStart}
                   onChange={(e) => setNewScheduledStart(e.target.value)}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
@@ -479,19 +477,22 @@ export const TripsPage: React.FC = () => {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                <label htmlFor="trip-newNotes" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Notes (optional)
                 </label>
                 <textarea
                   rows={2}
+                  maxLength={500}
                   placeholder="Special instructions or timetable comments..."
+                  id="trip-newNotes"
                   value={newNotes}
                   onChange={(e) => setNewNotes(e.target.value)}
                   className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
 
-              <div className="mt-6 flex items-center justify-end gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
+            </div>
+            <div className="flex shrink-0 items-center justify-end gap-3 border-t border-slate-100 px-5 py-3 dark:border-slate-800">
                 <button
                   type="button"
                   onClick={() => setIsCreateModalOpen(false)}
@@ -502,7 +503,7 @@ export const TripsPage: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={createTripMutation.isPending}
+                  disabled={createTripMutation.isPending || associationsPending || !!associationsError}
                   className="inline-flex items-center justify-center px-4 py-2 text-sm font-medium rounded-lg shadow-sm text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 disabled:opacity-50"
                 >
                   {createTripMutation.isPending && (
@@ -511,9 +512,8 @@ export const TripsPage: React.FC = () => {
                   Create Trip
                 </button>
               </div>
-            </form>
-          </div>
-        </div>
+          </form>
+        </FormDialog>
       )}
 
       {/* Cancel Trip Modal with Reason */}

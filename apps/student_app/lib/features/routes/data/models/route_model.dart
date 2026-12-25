@@ -1,16 +1,35 @@
 import 'package:equatable/equatable.dart';
 
+class RouteSummaryModel {
+  const RouteSummaryModel(this.routeId, this.routeNumber, this.routeName,
+      this.stopCount, this.status);
+  final String routeId, routeNumber, routeName, status;
+  final int stopCount;
+  factory RouteSummaryModel.fromJson(Map<String, dynamic> json) =>
+      RouteSummaryModel(
+        json['routeId'] as String,
+        json['routeCode'] as String,
+        json['routeName'] as String,
+        json['stopCount'] as int,
+        json['status'] as String,
+      );
+}
+
 class RouteStopReference extends Equatable {
   final String stopId;
   final int sequence;
   final String? scheduledTime; // e.g. "08:15" or offset
   final int? scheduledOffset;
+  final bool isPickup;
+  final bool isDropoff;
 
   const RouteStopReference({
     required this.stopId,
     required this.sequence,
     this.scheduledTime,
     this.scheduledOffset,
+    this.isPickup = false,
+    this.isDropoff = false,
   });
 
   factory RouteStopReference.fromJson(Map<String, dynamic> json) {
@@ -23,6 +42,8 @@ class RouteStopReference extends Equatable {
       sequence: (json['sequence'] as num?)?.toInt() ?? 0,
       scheduledTime: time,
       scheduledOffset: offset,
+      isPickup: json['isPickup'] == true,
+      isDropoff: json['isDropoff'] == true,
     );
   }
 
@@ -32,11 +53,14 @@ class RouteStopReference extends Equatable {
       'sequence': sequence,
       'scheduledTime': scheduledTime,
       if (scheduledOffset != null) 'scheduledOffset': scheduledOffset,
+      'isPickup': isPickup,
+      'isDropoff': isDropoff,
     };
   }
 
   @override
-  List<Object?> get props => [stopId, sequence, scheduledTime, scheduledOffset];
+  List<Object?> get props =>
+      [stopId, sequence, scheduledTime, scheduledOffset, isPickup, isDropoff];
 }
 
 class RouteModel extends Equatable {
@@ -48,6 +72,7 @@ class RouteModel extends Equatable {
   final List<RouteStopReference> stops;
   final String? polyline;
   final String? color; // e.g. "#1565C0"
+  final List<({double lat, double lng})> geometry;
   final String? direction; // 'inbound' | 'outbound' | 'circular'
   final int? estimatedDuration;
   final bool isActive;
@@ -63,6 +88,7 @@ class RouteModel extends Equatable {
     this.stops = const [],
     this.polyline,
     this.color,
+    this.geometry = const [],
     this.direction,
     this.estimatedDuration,
     this.isActive = true,
@@ -71,28 +97,32 @@ class RouteModel extends Equatable {
   });
 
   factory RouteModel.fromJson(Map<String, dynamic> json) {
-    var rawStops = json['stops'] ?? json['stopSequence'];
+    final rawStops = json['stopSequence'] ?? json['stops'];
     List<RouteStopReference> stopsList = [];
     if (rawStops is List) {
       stopsList = rawStops
           .map((s) => RouteStopReference.fromJson(s as Map<String, dynamic>))
-          .toList();
+          .toList()
+        ..sort((a, b) => a.sequence.compareTo(b.sequence));
     }
 
     final status = json['status'] as String?;
-    final active = json['isActive'] as bool? ?? (status == null || status == 'active');
+    final active =
+        json['isActive'] as bool? ?? (status == null || status == 'active');
 
     return RouteModel(
       routeId: json['routeId'] as String? ?? json['id'] as String? ?? '',
-      routeNumber: json['routeNumber'] as String? ??
-          json['routeCode'] as String? ??
-          '',
+      routeNumber:
+          json['routeNumber'] as String? ?? json['routeCode'] as String? ?? '',
       routeName: json['routeName'] as String? ?? json['name'] as String? ?? '',
-      startPoint: json['startPoint'] as String? ?? json['originStopId'] as String?,
-      endPoint: json['endPoint'] as String? ?? json['destinationStopId'] as String?,
+      startPoint:
+          json['startPoint'] as String? ?? json['originStopId'] as String?,
+      endPoint:
+          json['endPoint'] as String? ?? json['destinationStopId'] as String?,
       stops: stopsList,
       polyline: json['polyline'] as String?,
       color: json['color'] as String?,
+      geometry: _geometry(json['geometry']),
       direction: json['direction'] as String?,
       estimatedDuration: (json['estimatedDuration'] as num?)?.toInt(),
       isActive: active,
@@ -107,6 +137,25 @@ class RouteModel extends Equatable {
               : null)
           : null,
     );
+  }
+
+  static List<({double lat, double lng})> _geometry(Object? raw) {
+    if (raw is! List || raw.length < 2) return [];
+    final result = <({double lat, double lng})>[];
+    for (final point in raw) {
+      if (point is! Map ||
+          point['latitude'] is! num ||
+          point['longitude'] is! num) {
+        return [];
+      }
+      final lat = (point['latitude'] as num).toDouble();
+      final lng = (point['longitude'] as num).toDouble();
+      if (!lat.isFinite || !lng.isFinite || lat.abs() > 90 || lng.abs() > 180) {
+        return [];
+      }
+      result.add((lat: lat, lng: lng));
+    }
+    return result;
   }
 
   Map<String, dynamic> toJson() {

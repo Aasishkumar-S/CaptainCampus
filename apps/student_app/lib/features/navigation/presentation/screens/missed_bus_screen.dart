@@ -1,485 +1,294 @@
+import '../../../../staging.dart';
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:permission_handler/permission_handler.dart';
-
-import '../../../../core/theme/app_colors.dart';
-import '../../../../core/widgets/common/custom_snackbar.dart';
+import 'package:go_router/go_router.dart';
+import '../../../../core/router/student_navigation.dart';
+import '../../../../core/widgets/common/transit_widgets.dart';
+import '../../../auth/presentation/providers/auth_provider.dart';
 import '../../../buses/presentation/providers/bus_providers.dart';
-import '../../../stops/data/models/stop_model.dart';
-import '../data/models/missed_bus_model.dart';
-import '../presentation/providers/missed_bus_providers.dart';
+import '../../../routes/data/transit_catalog.dart';
+import '../providers/missed_bus_providers.dart';
+import 'walking_directions_screen.dart';
 
 class MissedBusScreen extends ConsumerStatefulWidget {
   const MissedBusScreen({super.key});
-
   @override
   ConsumerState<MissedBusScreen> createState() => _MissedBusScreenState();
 }
 
 class _MissedBusScreenState extends ConsumerState<MissedBusScreen> {
-  String _selectedStopId = 'stop-001';
-  String? _selectedRouteId;
-  String? _destinationStopId;
-  Position? _studentPosition;
-  bool _isAcquiringLocation = false;
+  String? _stopId, _routeId;
+  bool _edited = false, _locating = false;
+  Position? _position;
+  String? _locationMessage;
+  MissedBusQueryArgs? _query;
 
   @override
   void initState() {
     super.initState();
-    _checkLocation();
+    unawaited(_restore());
   }
 
-  Future<void> _checkLocation() async {
-    final status = await Permission.locationWhenInUse.status;
-    if (status.isGranted) {
-      try {
-        final pos = await Geolocator.getCurrentPosition(
-          desiredAccuracy: LocationAccuracy.medium,
-          timeLimit: const Duration(seconds: 4),
-        );
-        if (mounted) setState(() => _studentPosition = pos);
-      } catch (_) {}
+  Future<void> _restore() async {
+    final owner = ref.read(authStateProvider).value?.uid;
+    if (owner == null) return;
+    final draft = await ref
+        .read(studentNavigationProvider)
+        .restoreTripDraft(owner, ref.read(restoreDetailValidatorProvider));
+    if (!mounted ||
+        _edited ||
+        ref.read(authStateProvider).value?.uid != owner) {
+      return;
+    }
+    final preferred = ref.read(userProfileProvider).value?.preferredStopId;
+    setState(() {
+      _stopId = draft.stopId ?? preferred;
+      _routeId = draft.routeId;
+    });
+  }
+
+  void _save() {
+    _edited = true;
+    final owner = ref.read(authStateProvider).value?.uid;
+    if (owner != null && _stopId != null) {
+      unawaited(ref
+          .read(studentNavigationProvider)
+          .saveTripDraft(owner, stopId: _stopId!, routeId: _routeId));
     }
   }
 
-  Future<void> _acquireLocation() async {
-    setState(() => _isAcquiringLocation = true);
+  Future<void> _useLocation() async {
+    if (staging) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text('Student GPS is disabled in staging.')),
+      );
+      return;
+    }
+    if (_locating) return;
+    setState(() => _locating = true);
     try {
-      final status = await Permission.locationWhenInUse.request();
-      if (status.isGranted) {
-        final pos = await Geolocator.getCurrentPosition(
-          desiredAccuracy: LocationAccuracy.high,
-          timeLimit: const Duration(seconds: 6),
-        );
-        setState(() {
-          _studentPosition = pos;
-          _isAcquiringLocation = false;
-        });
+      if (!await Geolocator.isLocationServiceEnabled()) {
         if (mounted) {
-          CustomSnackBar.showSuccess(context, 'Current GPS position linked for accurate walking radius.');
+          setState(() => _locationMessage = 'Device location is disabled.');
         }
-      } else {
-        setState(() => _isAcquiringLocation = false);
-        if (mounted) {
-          CustomSnackBar.showWarning(context, 'Location permission denied. Using selected stop as reference point.');
-        }
+        return;
       }
-    } catch (e) {
-      setState(() => _isAcquiringLocation = false);
+      var access = await Geolocator.checkPermission();
+      if (access == LocationPermission.denied) {
+        access = await Geolocator.requestPermission();
+      }
+      if (access != LocationPermission.always &&
+          access != LocationPermission.whileInUse) {
+        if (mounted) {
+          setState(() => _locationMessage =
+              'Location permission denied. You can still check your boarding stop.');
+        }
+        return;
+      }
+      final current = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.high,
+          timeLimit: const Duration(seconds: 8));
+      if (mounted) {
+        setState(() {
+          _position = current;
+          _query = null;
+          _locationMessage = 'Current location ready.';
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() => _locationMessage = 'Current location unavailable.');
+      }
+    } finally {
+      if (mounted) setState(() => _locating = false);
     }
   }
+
+  void _guide(String stopId) => context.push('/walking-directions',
+      extra: BoardingGuidance(
+        stopId: stopId,
+        latitude: _position?.latitude,
+        longitude: _position?.longitude,
+      ));
 
   @override
   Widget build(BuildContext context) {
-    final stopsAsync = ref.watch(activeStopsProvider);
-    final routesAsync = ref.watch(activeRoutesProvider);
-
-    final stops = stopsAsync.value ?? [];
-    final routes = routesAsync.value ?? [];
-
-    final queryArgs = MissedBusQueryArgs(
-      preferredStopId: _selectedStopId,
-      preferredRouteId: _selectedRouteId,
-      destinationStopId: _destinationStopId,
-      studentLatitude: _studentPosition?.latitude,
-      studentLongitude: _studentPosition?.longitude,
-    );
-
-    final recsAsync = ref.watch(missedBusRecommendationsProvider(queryArgs));
-
+    final eligible = ref.watch(boardingStopsProvider);
+    final catalog = ref.watch(activeStopsProvider);
+    final settings = ref.watch(transitSettingsProvider);
+    final valid = eligible.asData?.value ?? <String>{};
+    final stops = (catalog.asData?.value ?? [])
+        .where((stop) => valid.contains(stop.stopId))
+        .toList();
+    final current = _stopId ??
+        (!_edited
+            ? ref.watch(userProfileProvider).value?.preferredStopId
+            : null);
+    final selected =
+        stops.any((stop) => stop.stopId == current) ? current : null;
+    final routes = selected == null
+        ? null
+        : ref.watch(routesServingStopProvider(selected));
+    final options = (routes?.asData?.value ?? [])
+        .where((route) => route.stops
+            .any((entry) => entry.stopId == selected && entry.isPickup))
+        .toList();
+    final intended =
+        options.any((route) => route.routeId == _routeId) ? _routeId : null;
+    final query = _query;
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Missed Bus Assistant'),
-      ),
-      body: CustomScrollView(
-        slivers: [
-          // Banner explanation
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
-              child: Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: const Color(0xFFFFF3E0),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: const Color(0xFFFFB74D)),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.directions_run_rounded, color: Color(0xFFE65100), size: 36),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'Missed your regular shuttle?',
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 16,
-                              color: Color(0xFFE65100),
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            _studentPosition != null
-                                ? 'Analyzing reachable stops within 800m of your exact position.'
-                                : 'Select your boarding stop below. Connect GPS for live walking distance.',
-                            style: const TextStyle(fontSize: 12, color: Color(0xFFB26A00)),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-
-          // Filters and selectors
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: Card(
-                elevation: 0,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
-                  side: BorderSide(color: Colors.grey.shade200),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.all(16.0),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'Trip Parameters',
-                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
-                      ),
-                      const SizedBox(height: 12),
-
-                      // Stop dropdown
-                      DropdownButtonFormField<String>(
-                        value: stops.any((s) => s.stopId == _selectedStopId) ? _selectedStopId : null,
-                        decoration: const InputDecoration(
-                          labelText: 'Original Boarding Stop',
-                          prefixIcon: Icon(Icons.pin_drop_rounded, color: AppColors.primary),
-                          border: OutlineInputBorder(),
-                        ),
-                        items: stops.map((s) {
-                          return DropdownMenuItem(
-                            value: s.stopId,
-                            child: Text(s.stopName, overflow: TextOverflow.ellipsis),
-                          );
-                        }).toList(),
-                        onChanged: (val) {
-                          if (val != null) setState(() => _selectedStopId = val);
-                        },
-                      ),
-                      const SizedBox(height: 12),
-
-                      // Optional Route filter
-                      DropdownButtonFormField<String?>(
-                        value: _selectedRouteId,
-                        decoration: const InputDecoration(
-                          labelText: 'Intended Line (Optional)',
-                          prefixIcon: Icon(Icons.alt_route_rounded, color: AppColors.primary),
-                          border: OutlineInputBorder(),
-                        ),
-                        items: [
-                          const DropdownMenuItem<String?>(
-                            value: null,
-                            child: Text('Any Feasible Campus Route'),
-                          ),
-                          ...routes.map((r) {
-                            return DropdownMenuItem<String?>(
-                              value: r.routeId,
-                              child: Text('${r.routeNumber} - ${r.routeName}', overflow: TextOverflow.ellipsis),
-                            );
-                          }),
-                        ],
-                        onChanged: (val) => setState(() => _selectedRouteId = val),
-                      ),
-                      const SizedBox(height: 12),
-
-                      // GPS Location button
-                      OutlinedButton.icon(
-                        onPressed: _isAcquiringLocation ? null : _acquireLocation,
-                        icon: _isAcquiringLocation
-                            ? const SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(strokeWidth: 2),
-                              )
-                            : Icon(
-                                _studentPosition != null ? Icons.my_location_rounded : Icons.location_searching_rounded,
-                                color: _studentPosition != null ? AppColors.success : AppColors.primary,
-                              ),
-                        label: Text(
-                          _studentPosition != null
-                              ? 'GPS Synced (${_studentPosition!.latitude.toStringAsFixed(4)}, ${_studentPosition!.longitude.toStringAsFixed(4)})'
-                              : 'Use Current GPS Position for Walking ETA',
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-
-          // Header
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  const Text(
-                    'Ranked Alternatives',
-                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.refresh_rounded),
-                    tooltip: 'Recalculate Alternatives',
-                    onPressed: () => ref.invalidate(missedBusRecommendationsProvider),
-                  ),
-                ],
-              ),
-            ),
-          ),
-
-          // Recommendations List
-          recsAsync.when(
-            data: (response) {
-              final recs = response.recommendations;
-              if (recs.isEmpty) {
-                return SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.all(32.0),
-                    child: Center(
-                      child: Column(
-                        children: [
-                          Icon(Icons.search_off_rounded, size: 54, color: Colors.grey.shade400),
-                          const SizedBox(height: 12),
-                          const Text(
-                            'No Suitable Shuttles Available Right Now',
-                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                          ),
-                          const SizedBox(height: 6),
-                          const Text(
-                            'All candidate buses are currently outside the 15-minute reachable window. Check back shortly as shuttles complete their loops.',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: AppColors.textSecondary, fontSize: 13),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                );
-              }
-
-              return SliverPadding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                sliver: SliverList(
-                  delegate: SliverChildBuilderDelegate(
-                    (context, index) {
-                      final rec = recs[index];
-                      return _RecommendationCard(
-                        rec: rec,
-                        isTopRecommendation: index == 0,
-                      );
-                    },
-                    childCount: recs.length,
-                  ),
-                ),
-              );
-            },
-            loading: () => const SliverFillRemaining(
-              child: Center(child: CircularProgressIndicator()),
-            ),
-            error: (err, _) => SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.all(24.0),
-                child: Center(child: Text('Failed to compute alternatives: $err')),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _RecommendationCard extends ConsumerWidget {
-  final MissedBusRecommendationModel rec;
-  final bool isTopRecommendation;
-
-  const _RecommendationCard({
-    required this.rec,
-    required this.isTopRecommendation,
-  });
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    Color badgeColor;
-    String badgeLabel;
-
-    switch (rec.type) {
-      case 'next_bus_same_stop':
-        badgeColor = AppColors.success;
-        badgeLabel = 'STAY AT STOP';
-        break;
-      case 'alternative_stop_same_route':
-        badgeColor = const Color(0xFF1565C0);
-        badgeLabel = 'WALK TO NEXT STOP';
-        break;
-      default:
-        badgeColor = const Color(0xFFF57F17);
-        badgeLabel = 'ALT ROUTE';
-    }
-
-    return Card(
-      margin: const EdgeInsets.only(bottom: 12),
-      elevation: isTopRecommendation ? 2 : 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: BorderSide(
-          color: isTopRecommendation ? AppColors.primary.withOpacity(0.5) : Colors.grey.shade200,
-          width: isTopRecommendation ? 1.5 : 1,
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Row(
-                  children: [
-                    if (isTopRecommendation)
-                      Container(
-                        margin: const EdgeInsets.only(right: 8),
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                        decoration: BoxDecoration(
-                          color: Colors.amber.shade100,
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: const Text(
-                          'BEST OPTION',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w800,
-                            color: Colors.brown,
-                          ),
-                        ),
-                      ),
-                    Text(
-                      'Shuttle ${rec.busNumber} (${rec.routeCode})',
-                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                    ),
-                  ],
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: badgeColor.withOpacity(0.12),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    badgeLabel,
-                    style: TextStyle(
-                      color: badgeColor,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Text(
-              rec.routeName,
-              style: const TextStyle(color: AppColors.textSecondary, fontSize: 13),
-            ),
-            const SizedBox(height: 12),
-
-            // Advice container
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: AppColors.surfaceVariant,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(
-                    rec.isSameStop ? Icons.pan_tool_rounded : Icons.directions_walk_rounded,
-                    color: AppColors.primary,
-                    size: 20,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      rec.advice,
-                      style: const TextStyle(fontSize: 13, height: 1.3),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
-
-            // Metrics row
-            Row(
-              children: [
-                if (rec.isWalkRequired) ...[
-                  const Icon(Icons.directions_walk, size: 16, color: AppColors.textSecondary),
-                  const SizedBox(width: 4),
-                  Text(
-                    '${rec.walkingDistanceMeters}m (~${rec.walkingMinutes} min)',
-                    style: const TextStyle(color: AppColors.textSecondary, fontSize: 12),
-                  ),
-                  const Spacer(),
-                ],
-                const Icon(Icons.access_time_filled, size: 16, color: AppColors.primary),
-                const SizedBox(width: 4),
-                Text(
-                  'Arrives in ${rec.etaMinutes} min',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    color: AppColors.primary,
-                    fontSize: 13,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-
-            // Navigation Button
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton.icon(
-                onPressed: () {
-                  ref.read(selectedRecommendationProvider.notifier).state = rec;
-                  context.push('/walking-directions');
-                },
-                icon: Icon(
-                  rec.isSameStop ? Icons.map_rounded : Icons.navigation_rounded,
-                  size: 18,
-                ),
-                label: Text(
-                  rec.isSameStop ? 'View Shuttle on Live Map' : 'Start Walking Directions',
-                ),
-              ),
-            ),
+      appBar: AppBar(title: const Text('Missed Bus Assistant')),
+      body: ListView(padding: const EdgeInsets.all(16), children: [
+        const Text('Check for another shuttle from an eligible boarding stop.'),
+        const SizedBox(height: 12),
+        if (catalog.isLoading || eligible.isLoading || settings.isLoading)
+          const LinearProgressIndicator(),
+        if ((eligible.error ?? catalog.error ?? settings.error)
+            case final error?)
+          TransitFailure(error, () {
+            ref.invalidate(boardingStopsProvider);
+            ref.invalidate(activeStopsProvider);
+            ref.invalidate(transitSettingsProvider);
+          }),
+        if (settings.asData?.value case final limits?)
+          Text(
+              'Walking radius: ${limits.walkingMeters} m · Waiting window: ${limits.waitingMinutes} min'),
+        if (eligible.hasValue && catalog.hasValue && stops.isEmpty)
+          const Text('No eligible boarding stops are available.'),
+        DropdownButtonFormField<String>(
+          key: ValueKey(selected),
+          initialValue: selected,
+          isExpanded: true,
+          decoration: const InputDecoration(labelText: 'Boarding stop'),
+          items: [
+            for (final stop in stops)
+              DropdownMenuItem(
+                  value: stop.stopId,
+                  child: Text(stop.stopName, overflow: TextOverflow.ellipsis))
           ],
+          onChanged: stops.isEmpty
+              ? null
+              : (value) {
+                  setState(() {
+                    _stopId = value;
+                    _routeId = null;
+                    _query = null;
+                  });
+                  _save();
+                },
         ),
-      ),
+        const SizedBox(height: 12),
+        if (routes?.isLoading == true) const LinearProgressIndicator(),
+        if (routes?.error case final error?)
+          TransitFailure(error,
+              () => ref.invalidate(routesServingStopProvider(selected!))),
+        DropdownButtonFormField<String>(
+          key: ValueKey('route-$intended'),
+          initialValue: intended ?? '',
+          isExpanded: true,
+          decoration:
+              const InputDecoration(labelText: 'Intended route (optional)'),
+          items: [
+            const DropdownMenuItem(
+                value: '', child: Text('Any eligible route')),
+            for (final route in options)
+              DropdownMenuItem(
+                  value: route.routeId,
+                  child: Text('${route.routeNumber} · ${route.routeName}',
+                      overflow: TextOverflow.ellipsis)),
+          ],
+          onChanged: selected == null
+              ? null
+              : (value) {
+                  setState(() {
+                    _stopId = selected;
+                    _routeId = value == '' ? null : value;
+                    _query = null;
+                  });
+                  _save();
+                },
+        ),
+        const SizedBox(height: 12),
+        OutlinedButton(
+            onPressed: _locating ? null : _useLocation,
+            child: Text(_locating ? 'Locating…' : 'Use my location')),
+        const Text(
+            'If enabled, your current location is sent to the campus backend to identify nearby stops.'),
+        if (_locationMessage != null) Text(_locationMessage!),
+        const SizedBox(height: 12),
+        FilledButton(
+          onPressed: selected == null ||
+                  settings.asData?.value.campus == null ||
+                  routes?.hasError == true
+              ? null
+              : () {
+                  final args = MissedBusQueryArgs(
+                      preferredStopId: selected,
+                      preferredRouteId: intended,
+                      studentLatitude: _position?.latitude,
+                      studentLongitude: _position?.longitude);
+                  ref.invalidate(missedBusRecommendationsProvider(args));
+                  setState(() => _query = args);
+                },
+          child: const Text('Check shuttles'),
+        ),
+        if (query != null)
+          ref.watch(missedBusRecommendationsProvider(query)).when(
+                loading: () => const Center(child: CircularProgressIndicator()),
+                error: (error, _) => TransitFailure(
+                    error,
+                    () => ref
+                        .invalidate(missedBusRecommendationsProvider(query))),
+                data: (response) => Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (response.recommendations.isEmpty)
+                        const Text(
+                            'No shuttle with a reliable arrival estimate was found at this stop.'),
+                      for (final item in response.recommendations)
+                        Card(
+                            child: Padding(
+                                padding: const EdgeInsets.all(12),
+                                child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      Text(
+                                          '${item.busNumber} · ${item.routeCode} · ${item.routeName}'),
+                                      Text(
+                                          '${item.departureStopName} · Estimated arrival: ${item.etaMinutes} min'),
+                                      if (item.simulated)
+                                        const Text('Simulated telemetry'),
+                                      Text(item.advice),
+                                      TextButton(
+                                          onPressed: () => context
+                                              .go(busTrackingPath(item.busId)),
+                                          child: const Text(
+                                              'View Shuttle on Live Map')),
+                                      TextButton(
+                                          onPressed: () =>
+                                              _guide(item.departureStopId),
+                                          child:
+                                              const Text('Boarding Guidance')),
+                                    ]))),
+                      if (response.nearbyStops.isNotEmpty) ...[
+                        const Text(
+                            'Nearby pickup stops · Walking reachability is unverified'),
+                        for (final stop in response.nearbyStops)
+                          ListTile(
+                              title: Text(stop.name),
+                              subtitle: Text(
+                                  '${stop.distanceMeters} m straight-line'),
+                              onTap: () => _guide(stop.stopId)),
+                      ],
+                    ]),
+              ),
+      ]),
     );
   }
 }
+
+String busTrackingPath(String busId) =>
+    Uri(path: '/home/live-map', queryParameters: {'bus': busId}).toString();

@@ -1,261 +1,197 @@
-import { Router, Request, Response } from 'express';
+import type * as FirebaseFirestore from 'firebase-admin/firestore';
+import { createHash, randomUUID } from 'node:crypto';
+import { Router } from 'express';
+import { z } from 'zod';
+import { Announcement, COLLECTIONS, User } from '@captain-campus/shared_types';
 import { db } from '../config/firebase';
-import { verifyFirebaseToken } from '../middleware/auth';
+import { optionalAuth, verifyFirebaseToken } from '../middleware/auth';
 import { requireAdmin } from '../middleware/rbac';
 import { asyncHandler, AppError } from '../middleware/errorHandler';
 import { successResponse, paginatedResponse } from '../utils/responseHelpers';
 import { writeAuditLog } from '../utils/auditLogger';
-import {
-  createAnnouncementSchema,
-  updateAnnouncementSchema,
-} from '../validation/announcementSchemas';
-import {
-  COLLECTIONS,
-  Announcement,
-  AnnouncementStatus,
-} from '@captain-campus/shared_types';
-import { v4 as uuidv4 } from 'uuid';
+import { publishedAnnouncement, visibleAnnouncement } from '../utils/announcementAudience';
+import { createAnnouncementSchema, updateAnnouncementSchema } from '../validation/announcementSchemas';
 import { NotificationService } from '../services/notificationService';
+import { documentId } from './boarding';
 
-/**
- * Public (Student) Announcements Router
- * Mounted at /api/v1/announcements
- */
+const announcements = () => db.collection(COLLECTIONS.ANNOUNCEMENTS);
+const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+
+async function validateTargets(data: Partial<Announcement>): Promise<void> {
+  if (data.affectedBusIds?.length) {
+    throw new AppError('Bus-targeted delivery is unavailable. Choose routes or boarding stops.', 400, 'BUS_TARGET_UNSUPPORTED');
+  }
+  const refs = [
+    ...(data.affectedRouteIds ?? []).map((id) => db.collection(COLLECTIONS.ROUTES).doc(id)),
+    ...(data.affectedStopIds ?? []).map((id) => db.collection(COLLECTIONS.STOPS).doc(id)),
+  ];
+  if (refs.length && (await db.getAll(...refs)).some((doc) => !doc.exists)) {
+    throw new AppError('One or more announcement targets do not exist.', 400, 'INVALID_ANNOUNCEMENT_TARGET');
+  }
+}
+
+function firstDeliveryStatus(item: Announcement) {
+  if (item.status !== 'published') return 'not_requested';
+  return publishedAnnouncement(item, Date.now()) ? 'pending' : 'deferred';
+}
+
+async function deliver(ref: FirebaseFirestore.DocumentReference, item: Announcement, retry = false): Promise<Announcement> {
+  const { sentCount, failedCount, retryableCount } = await NotificationService.sendCampusAlert({
+    title: item.title, body: item.message, type: 'announcement',
+    targetRouteIds: item.affectedRouteIds, targetStopIds: item.affectedStopIds,
+    data: { announcementId: item.announcementId, severity: item.severity }, announcementId: item.announcementId, retry,
+  });
+  const status = sentCount ? failedCount ? 'partial' : 'sent' : failedCount ? 'failed' : 'no_recipients';
+  const result: Partial<Announcement> = {
+    deliveryStatus: status, retryableCount, fcmSent: sentCount > 0,
+    ...(sentCount > 0 ? { fcmSentAt: item.fcmSentAt ?? new Date().toISOString() } : {}),
+  };
+  await ref.update(result);
+  return { ...item, ...result };
+}
+
+async function finishDelivery(ref: FirebaseFirestore.DocumentReference, item: Announcement, retry = false) {
+  if (item.deliveryStatus !== 'pending') return item;
+  try {
+    return await deliver(ref, item, retry);
+  } catch {
+    // Keep the claim when delivery cannot be confirmed. Retrying an uncertain send can duplicate a push.
+    console.warn('Announcement delivery state could not be confirmed');
+    return item;
+  }
+}
+
 export const announcementsPublicRouter = Router();
+announcementsPublicRouter.get('/', optionalAuth, asyncHandler(async (req, res) => {
+  const routeId = documentId.optional().parse(req.query.routeId);
+  const isAdmin = req.user?.role === 'admin' || req.user?.role === 'super_admin';
+  const [snapshot, profile] = await Promise.all([
+    announcements().where('status', '==', 'published').get(),
+    req.user && !isAdmin ? db.collection(COLLECTIONS.USERS).doc(req.user.uid).get() : undefined,
+  ]);
+  const now = Date.now();
+  const items = snapshot.docs.map((doc) => doc.data() as Announcement)
+    .filter((item) => publishedAnnouncement(item, now) &&
+      (!routeId || !item.affectedRouteIds?.length || item.affectedRouteIds.includes(routeId)) &&
+      (isAdmin || visibleAnnouncement(item, profile?.data() as User | undefined)))
+    .sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
+  res.set('Cache-Control', 'no-store').json(successResponse(isAdmin ? items : items.map((item) => ({
+    announcementId: item.announcementId, title: item.title, message: item.message, severity: item.severity,
+    affectedRouteIds: item.affectedRouteIds, affectedStopIds: item.affectedStopIds, createdAt: item.createdAt,
+    publishAt: item.publishAt, expiresAt: item.expiresAt, status: item.status,
+  }))));
+}));
 
-/**
- * GET /api/v1/announcements
- * List published, non-expired announcements. Optional ?routeId= filter.
- */
-announcementsPublicRouter.get(
-  '/',
-  asyncHandler(async (req: Request, res: Response) => {
-    const { routeId } = req.query;
-    const nowIso = new Date().toISOString();
-
-    const snapshot = await db
-      .collection(COLLECTIONS.ANNOUNCEMENTS)
-      .where('status', '==', 'published')
-      .get();
-
-    const announcements: Announcement[] = [];
-    snapshot.forEach((doc) => {
-      announcements.push(doc.data() as Announcement);
-    });
-
-    // Filter out expired announcements and those scheduled for future publish
-    const activeAnnouncements = announcements.filter((a) => {
-      if (a.publishAt && a.publishAt > nowIso) return false;
-      if (a.expiresAt && a.expiresAt < nowIso) return false;
-      if (routeId && typeof routeId === 'string') {
-        // If announcement has affectedRouteIds, check if routeId is included or empty array (general)
-        if (a.affectedRouteIds && a.affectedRouteIds.length > 0) {
-          return a.affectedRouteIds.includes(routeId);
-        }
-      }
-      return true;
-    });
-
-    // Sort newest first
-    activeAnnouncements.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-
-    res.json(successResponse(activeAnnouncements));
-  })
-);
-
-/**
- * Admin Announcements Router
- * Mounted at /api/v1/admin/announcements
- */
 export const announcementsAdminRouter = Router();
+announcementsAdminRouter.use(verifyFirebaseToken, requireAdmin, (_req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
 
-/**
- * GET /api/v1/admin/announcements
- * List all announcements across all statuses with pagination (?page=&pageSize=).
- */
-announcementsAdminRouter.get(
-  '/',
-  verifyFirebaseToken,
-  requireAdmin,
-  asyncHandler(async (req: Request, res: Response) => {
-    const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
-    const pageSize = Math.max(1, Math.min(100, parseInt(req.query.pageSize as string, 10) || 20));
+announcementsAdminRouter.get('/', asyncHandler(async (req, res) => {
+  const { page, pageSize } = z.object({
+    page: z.coerce.number().int().min(1).max(1_000_000).default(1),
+    pageSize: z.coerce.number().int().min(1).max(100).default(20),
+  }).parse(req.query);
+  const collection = announcements();
+  const [rows, count] = await Promise.all([
+    collection.orderBy('createdAt', 'desc').offset((page - 1) * pageSize).limit(pageSize).get(),
+    collection.count().get(),
+  ]);
+  res.json(successResponse(paginatedResponse(rows.docs.map((doc) => doc.data() as Announcement), count.data().count, page, pageSize)));
+}));
 
-    const snapshot = await db.collection(COLLECTIONS.ANNOUNCEMENTS).get();
-
-    const allAnnouncements: Announcement[] = [];
-    snapshot.forEach((doc) => {
-      allAnnouncements.push(doc.data() as Announcement);
-    });
-
-    allAnnouncements.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-
-    const total = allAnnouncements.length;
-    const startIndex = (page - 1) * pageSize;
-    const paginatedAnnouncements = allAnnouncements.slice(startIndex, startIndex + pageSize);
-
-    res.json(successResponse(paginatedResponse(paginatedAnnouncements, total, page, pageSize)));
-  })
-);
-
-/**
- * POST /api/v1/admin/announcements
- * Create new announcement.
- */
-announcementsAdminRouter.post(
-  '/',
-  verifyFirebaseToken,
-  requireAdmin,
-  asyncHandler(async (req: Request, res: Response) => {
-    const validatedData = createAnnouncementSchema.parse(req.body);
-
-    const announcementId = uuidv4();
-    const now = new Date().toISOString();
-
-    const newAnnouncement: Announcement = {
-      announcementId,
-      title: validatedData.title.trim(),
-      message: validatedData.message.trim(),
-      severity: validatedData.severity,
-      affectedRouteIds: validatedData.affectedRouteIds || [],
-      affectedStopIds: validatedData.affectedStopIds,
-      affectedBusIds: validatedData.affectedBusIds,
-      createdBy: req.user!.uid,
-      createdAt: now,
-      publishAt: validatedData.publishAt,
-      expiresAt: validatedData.expiresAt,
-      status: validatedData.status,
-      fcmSent: false,
-    };
-
-    await db.collection(COLLECTIONS.ANNOUNCEMENTS).doc(announcementId).set(newAnnouncement);
-
-    // Dispatch FCM notification if published
-    if (newAnnouncement.status === 'published') {
-      try {
-        await NotificationService.sendCampusAlert({
-          title: `Transit Announcement: ${newAnnouncement.title}`,
-          body: newAnnouncement.message,
-          type: 'announcement',
-          relatedRouteId: newAnnouncement.affectedRouteIds?.[0],
-          data: {
-            announcementId,
-            severity: newAnnouncement.severity,
-          },
-        });
-        await db.collection(COLLECTIONS.ANNOUNCEMENTS).doc(announcementId).update({
-          fcmSent: true,
-          fcmSentAt: new Date().toISOString(),
-        });
-        newAnnouncement.fcmSent = true;
-      } catch (err) {
-        console.warn('FCM dispatch failed for announcement:', err);
-      }
+announcementsAdminRouter.post('/', asyncHandler(async (req, res) => {
+  const data = createAnnouncementSchema.parse(req.body);
+  const uid = req.user!.uid;
+  const key = z.string().trim().min(8).max(128).regex(/^[\w-]+$/).optional().parse(req.get('Idempotency-Key'));
+  const id = key ? digest(uid + ':' + key) : randomUUID();
+  const ref = announcements().doc(id);
+  const requestRef = db.collection('announcementPublicationRequests').doc(id);
+  const signature = digest(JSON.stringify(data));
+  const previous = key ? await requestRef.get() : null;
+  if (previous?.exists) {
+    if (previous.get('signature') !== signature) throw new AppError('This submission key belongs to another announcement.', 409, 'IDEMPOTENCY_CONFLICT');
+    return res.status(200).json(successResponse((await ref.get()).data() as Announcement));
+  }
+  await validateTargets(data);
+  const item: Announcement = {
+    announcementId: id, title: data.title, message: data.message, severity: data.severity,
+    affectedRouteIds: data.affectedRouteIds, affectedStopIds: data.affectedStopIds ?? [], affectedBusIds: [],
+    createdBy: uid, createdAt: new Date().toISOString(), status: data.status, fcmSent: false,
+    ...(data.publishAt ? { publishAt: data.publishAt } : {}), ...(data.expiresAt ? { expiresAt: data.expiresAt } : {}),
+  };
+  item.deliveryStatus = firstDeliveryStatus(item);
+  const created = await db.runTransaction(async (tx) => {
+    const existing = key ? await tx.get(requestRef) : null;
+    if (existing?.exists) {
+      if (existing.get('signature') !== signature) throw new AppError('This submission key belongs to another announcement.', 409, 'IDEMPOTENCY_CONFLICT');
+      return false;
     }
+    tx.create(ref, item);
+    if (key) tx.create(requestRef, { signature });
+    return true;
+  });
+  if (!created) return res.status(200).json(successResponse((await ref.get()).data() as Announcement));
+  const published = await finishDelivery(ref, item);
+  await writeAuditLog({
+    actorId: uid, actorRole: req.user!.role, action: 'announcement.published',
+    affectedCollection: COLLECTIONS.ANNOUNCEMENTS, affectedDocId: id, after: { status: published.status },
+  });
+  res.status(201).json(successResponse(published, 'Announcement saved.'));
+}));
 
-    await writeAuditLog({
-      actorId: req.user!.uid,
-      actorEmail: req.user!.email,
-      actorRole: req.user!.role,
-      action: 'announcement.published',
-      affectedCollection: COLLECTIONS.ANNOUNCEMENTS,
-      affectedDocId: announcementId,
-      after: newAnnouncement as unknown as Record<string, unknown>,
-      ipAddress: req.ip,
-      userAgent: req.get('user-agent'),
-    });
-
-    res.status(201).json(successResponse(newAnnouncement, 'Announcement created successfully'));
-  })
-);
-
-/**
- * PATCH /api/v1/admin/announcements/:id
- * Update announcement.
- */
-announcementsAdminRouter.patch(
-  '/:id',
-  verifyFirebaseToken,
-  requireAdmin,
-  asyncHandler(async (req: Request, res: Response) => {
-    const { id } = req.params;
-    const validatedData = updateAnnouncementSchema.parse(req.body);
-
-    const announcementRef = db.collection(COLLECTIONS.ANNOUNCEMENTS).doc(id);
-    const snap = await announcementRef.get();
-
-    if (!snap.exists) {
-      throw new AppError(`Announcement with ID '${id}' not found`, 404, 'ANNOUNCEMENT_NOT_FOUND');
+announcementsAdminRouter.patch('/:id', asyncHandler(async (req, res) => {
+  const ref = announcements().doc(documentId.parse(req.params.id));
+  const updates = updateAnnouncementSchema.parse(req.body);
+  await validateTargets(updates);
+  const result = await db.runTransaction(async (tx) => {
+    const current = (await tx.get(ref)).data() as Announcement | undefined;
+    if (!current) throw new AppError('Announcement not found.', 404, 'ANNOUNCEMENT_NOT_FOUND');
+    if (current.status !== 'draft') {
+      if (Object.keys(updates).length === 1 && updates.status === current.status) return { item: current, publish: false };
+      throw new AppError('Only drafts can be edited.', 409, 'ANNOUNCEMENT_ALREADY_PUBLISHED');
     }
-
-    const beforeData = snap.data() as Announcement;
-
-    const updates: Partial<Announcement> = {
-      ...validatedData,
-      ...(validatedData.title ? { title: validatedData.title.trim() } : {}),
-      ...(validatedData.message ? { message: validatedData.message.trim() } : {}),
-    };
-
-    await announcementRef.update(updates);
-
-    const updatedDoc = (await announcementRef.get()).data() as Announcement;
-
-    await writeAuditLog({
-      actorId: req.user!.uid,
-      actorEmail: req.user!.email,
-      actorRole: req.user!.role,
-      action: 'announcement.published',
-      affectedCollection: COLLECTIONS.ANNOUNCEMENTS,
-      affectedDocId: id,
-      before: beforeData as unknown as Record<string, unknown>,
-      after: updatedDoc as unknown as Record<string, unknown>,
-      ipAddress: req.ip,
-      userAgent: req.get('user-agent'),
-    });
-
-    res.json(successResponse(updatedDoc, 'Announcement updated successfully'));
-  })
-);
-
-/**
- * DELETE /api/v1/admin/announcements/:id
- * Cancel announcement (status: 'cancelled').
- */
-announcementsAdminRouter.delete(
-  '/:id',
-  verifyFirebaseToken,
-  requireAdmin,
-  asyncHandler(async (req: Request, res: Response) => {
-    const { id } = req.params;
-    const announcementRef = db.collection(COLLECTIONS.ANNOUNCEMENTS).doc(id);
-    const snap = await announcementRef.get();
-
-    if (!snap.exists) {
-      throw new AppError(`Announcement with ID '${id}' not found`, 404, 'ANNOUNCEMENT_NOT_FOUND');
+    const item = { ...current, ...updates };
+    const publish = item.status === 'published';
+    if (publish && item.affectedBusIds?.length) {
+      throw new AppError('Bus-targeted delivery is unavailable.', 400, 'BUS_TARGET_UNSUPPORTED');
     }
+    item.deliveryStatus = firstDeliveryStatus(item);
+    tx.set(ref, item);
+    return { item, publish };
+  });
+  res.json(successResponse(result.publish ? await finishDelivery(ref, result.item) : result.item));
+}));
 
-    const beforeData = snap.data() as Announcement;
-    const updates = {
-      status: 'cancelled' as AnnouncementStatus,
-    };
+announcementsAdminRouter.post('/:id/retry-delivery', asyncHandler(async (req, res) => {
+  const ref = announcements().doc(documentId.parse(req.params.id));
+  const item = await db.runTransaction(async (tx) => {
+    const current = (await tx.get(ref)).data() as Announcement | undefined;
+    if (!current) throw new AppError('Announcement not found.', 404, 'ANNOUNCEMENT_NOT_FOUND');
+    if (!publishedAnnouncement(current, Date.now()) || current.affectedBusIds?.length ||
+        !['partial', 'failed'].includes(current.deliveryStatus ?? '') || !current.retryableCount) {
+      throw new AppError('This announcement has no confirmed retryable push failures.', 409, 'NO_RETRYABLE_DELIVERY');
+    }
+    tx.update(ref, { deliveryStatus: 'pending' });
+    return { ...current, deliveryStatus: 'pending' } as Announcement;
+  });
+  res.json(successResponse(await finishDelivery(ref, item, true)));
+}));
 
-    await announcementRef.update(updates);
-
-    const updatedDoc = (await announcementRef.get()).data() as Announcement;
-
-    await writeAuditLog({
-      actorId: req.user!.uid,
-      actorEmail: req.user!.email,
-      actorRole: req.user!.role,
-      action: 'announcement.cancelled',
-      affectedCollection: COLLECTIONS.ANNOUNCEMENTS,
-      affectedDocId: id,
-      before: beforeData as unknown as Record<string, unknown>,
-      after: updatedDoc as unknown as Record<string, unknown>,
-      ipAddress: req.ip,
-      userAgent: req.get('user-agent'),
-    });
-
-    res.json(successResponse(updatedDoc, 'Announcement cancelled successfully'));
-  })
-);
+announcementsAdminRouter.delete('/:id', asyncHandler(async (req, res) => {
+  const id = documentId.parse(req.params.id);
+  const ref = announcements().doc(id);
+  const item = await db.runTransaction(async (tx) => {
+    const current = (await tx.get(ref)).data() as Announcement | undefined;
+    if (!current) throw new AppError('Announcement not found.', 404, 'ANNOUNCEMENT_NOT_FOUND');
+    const status = 'cancelled' as const;
+    tx.update(ref, { status });
+    return { ...current, status };
+  });
+  await writeAuditLog({
+    actorId: req.user!.uid, actorRole: req.user!.role, action: 'announcement.cancelled',
+    affectedCollection: COLLECTIONS.ANNOUNCEMENTS, affectedDocId: id,
+  });
+  res.json(successResponse(item));
+}));

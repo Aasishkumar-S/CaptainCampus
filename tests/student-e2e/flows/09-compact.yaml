@@ -1,0 +1,17 @@
+appId: com.captaincampus.student
+name: Compact Android layout with a light app under system dark mode
+---
+- runFlow: ../steps/home.yaml
+- assertVisible: "KRCT Campus Shuttles"
+- assertVisible: '(?s)^Live Map\nTab 2 of 5$'
+- assertVisible: '(?s)^My Stops\nTab 3 of 5$'
+- assertVisible: '(?s)^Profile\nTab 5 of 5$'
+- takeScreenshot: compact-dashboard
+- scrollUntilVisible:
+    element: "All Routes"
+    visibilityPercentage: 90
+- tapOn: "All Routes"
+- assertVisible: "All Routes"
+- tapOn: "(?s).*Synthetic Trip Loop.*"
+- assertVisible: "Route Details"
+- assertVisible: "View route on map"

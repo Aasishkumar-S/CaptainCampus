@@ -1,3 +1,5 @@
+import type * as FirebaseFirestore from 'firebase-admin/firestore';
+import { FieldValue } from 'firebase-admin/firestore';
 import { Router, Request, Response } from 'express';
 import { db } from '../config/firebase';
 import { verifyFirebaseToken } from '../middleware/auth';
@@ -17,7 +19,7 @@ import {
   DriverStatus,
   Trip,
 } from '@captain-campus/shared_types';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'node:crypto';
 
 const router = Router();
 
@@ -105,7 +107,7 @@ router.post(
       );
     }
 
-    const driverId = uuidv4();
+    const driverId = randomUUID();
     const now = new Date().toISOString();
 
    
@@ -199,7 +201,14 @@ router.patch(
       updatedAt: new Date().toISOString(),
     };
 
-    await driverRef.update(updates);
+    await db.runTransaction(async tx => {
+      const current = await tx.get(driverRef);
+      if (current.get('authUid') && (updates.status !== undefined && updates.status !== current.get('status') ||
+          updates.email !== undefined && updates.email !== current.get('email'))) {
+        throw new AppError('Use the driver account administration endpoints.', 409, 'DRIVER_ACCOUNT_MANAGED');
+      }
+      tx.update(driverRef, updates);
+    });
 
     const updatedDoc = (await driverRef.get()).data() as Driver;
 
@@ -235,54 +244,59 @@ router.patch(
     const driverRef = db.collection(COLLECTIONS.DRIVERS).doc(driverId);
     const busRef = db.collection(COLLECTIONS.BUSES).doc(busId);
 
-    const [driverSnap, busSnap] = await Promise.all([driverRef.get(), busRef.get()]);
+    const { driverData, busData } = await db.runTransaction(async batch => {
+      const [driverSnap, busSnap] = await Promise.all([batch.get(driverRef), batch.get(busRef)]);
 
-    if (!driverSnap.exists) {
-      throw new AppError(`Driver with ID '${driverId}' not found`, 404, 'DRIVER_NOT_FOUND');
-    }
-    if (!busSnap.exists) {
-      throw new AppError(`Bus with ID '${busId}' not found`, 404, 'BUS_NOT_FOUND');
-    }
+      if (!driverSnap.exists) {
+        throw new AppError(`Driver with ID '${driverId}' not found`, 404, 'DRIVER_NOT_FOUND');
+      }
+      if (!busSnap.exists) {
+        throw new AppError(`Bus with ID '${busId}' not found`, 404, 'BUS_NOT_FOUND');
+      }
 
-    const driverData = driverSnap.data() as Driver;
-    const busData = busSnap.data() as Bus;
+      const driverData = driverSnap.data() as Driver;
+      const busData = busSnap.data() as Bus;
 
-    if (driverData.status !== 'active') {
-      throw new AppError(
-        `Cannot assign driver with status '${driverData.status}'. Driver must be active.`,
-        400,
-        'DRIVER_NOT_ACTIVE'
-      );
-    }
+      if (driverData.status !== 'active') {
+        throw new AppError(
+          `Cannot assign driver with status '${driverData.status}'. Driver must be active.`,
+          400,
+          'DRIVER_NOT_ACTIVE'
+        );
+      }
 
-    if (busData.status !== 'active') {
-      throw new AppError(
-        `Cannot assign bus with status '${busData.status}'. Bus must be active.`,
-        400,
-        'BUS_NOT_ACTIVE'
-      );
-    }
+      if (busData.status !== 'active') {
+        throw new AppError(
+          `Cannot assign bus with status '${busData.status}'. Bus must be active.`,
+          400,
+          'BUS_NOT_ACTIVE'
+        );
+      }
 
-    // If driver was previously assigned to another bus, clear that bus's driverId
-    const now = new Date().toISOString();
-    const batch = db.batch();
+      // If driver was previously assigned to another bus, clear that bus's driverId
+      const now = new Date().toISOString();
+      if (driverData.currentTripId || busData.currentTripId) throw new AppError('End the active trip first.', 409, 'ACTIVE_TRIP');
+      const oldBus = driverData.currentBusId && driverData.currentBusId !== busId ? await batch.get(db.collection(COLLECTIONS.BUSES).doc(driverData.currentBusId)) : null;
+      const oldDriver = busData.driverId && busData.driverId !== driverId ? await batch.get(db.collection(COLLECTIONS.DRIVERS).doc(busData.driverId)) : null;
+      if (oldBus?.get('currentTripId') || oldDriver?.get('currentTripId')) throw new AppError('End the active trip first.', 409, 'ACTIVE_TRIP');
 
-    if (driverData.currentBusId && driverData.currentBusId !== busId) {
-      const oldBusRef = db.collection(COLLECTIONS.BUSES).doc(driverData.currentBusId);
-      batch.update(oldBusRef, { driverId: adminFirestoreDelete(), updatedAt: now });
-    }
+      if (driverData.currentBusId && driverData.currentBusId !== busId) {
+        const oldBusRef = db.collection(COLLECTIONS.BUSES).doc(driverData.currentBusId);
+        batch.update(oldBusRef, { driverId: adminFirestoreDelete(), updatedAt: now });
+      }
 
-    // If bus was previously assigned to another driver, clear that driver's currentBusId
-    if (busData.driverId && busData.driverId !== driverId) {
-      const oldDriverRef = db.collection(COLLECTIONS.DRIVERS).doc(busData.driverId);
-      batch.update(oldDriverRef, { currentBusId: adminFirestoreDelete(), updatedAt: now });
-    }
+      // If bus was previously assigned to another driver, clear that driver's currentBusId
+      if (busData.driverId && busData.driverId !== driverId) {
+        const oldDriverRef = db.collection(COLLECTIONS.DRIVERS).doc(busData.driverId);
+        batch.update(oldDriverRef, { currentBusId: adminFirestoreDelete(), updatedAt: now });
+      }
 
-    // Update current bus and driver
-    batch.update(driverRef, { currentBusId: busId, updatedAt: now });
-    batch.update(busRef, { driverId, updatedAt: now });
+      // Update current bus and driver
+      batch.update(driverRef, { currentBusId: busId, updatedAt: now });
+      batch.update(busRef, { driverId, updatedAt: now });
 
-    await batch.commit();
+      return { driverData, busData };
+    });
 
     const updatedDriver = (await driverRef.get()).data() as Driver;
 
@@ -314,26 +328,29 @@ router.patch(
   asyncHandler(async (req: Request, res: Response) => {
     const { driverId } = req.params;
     const driverRef = db.collection(COLLECTIONS.DRIVERS).doc(driverId);
-    const driverSnap = await driverRef.get();
+    const driverData = await db.runTransaction(async batch => {
+      const driverSnap = await batch.get(driverRef);
 
-    if (!driverSnap.exists) {
-      throw new AppError(`Driver with ID '${driverId}' not found`, 404, 'DRIVER_NOT_FOUND');
-    }
+      if (!driverSnap.exists) {
+        throw new AppError(`Driver with ID '${driverId}' not found`, 404, 'DRIVER_NOT_FOUND');
+      }
 
-    const driverData = driverSnap.data() as Driver;
-    const currentBusId = driverData.currentBusId;
+      const driverData = driverSnap.data() as Driver;
+      const currentBusId = driverData.currentBusId;
 
-    const now = new Date().toISOString();
-    const batch = db.batch();
+      const now = new Date().toISOString();
+      const bus = currentBusId ? await batch.get(db.collection(COLLECTIONS.BUSES).doc(currentBusId)) : null;
+      if (driverData.currentTripId || bus?.get('currentTripId')) throw new AppError('End the active trip first.', 409, 'ACTIVE_TRIP');
 
-    batch.update(driverRef, { currentBusId: adminFirestoreDelete(), updatedAt: now });
+      batch.update(driverRef, { currentBusId: adminFirestoreDelete(), updatedAt: now });
 
-    if (currentBusId) {
-      const busRef = db.collection(COLLECTIONS.BUSES).doc(currentBusId);
-      batch.update(busRef, { driverId: adminFirestoreDelete(), updatedAt: now });
-    }
+      if (currentBusId) {
+        const busRef = db.collection(COLLECTIONS.BUSES).doc(currentBusId);
+        batch.update(busRef, { driverId: adminFirestoreDelete(), updatedAt: now });
+      }
 
-    await batch.commit();
+      return driverData;
+    });
 
     const updatedDriver = (await driverRef.get()).data() as Driver;
 
@@ -365,37 +382,38 @@ router.delete(
   asyncHandler(async (req: Request, res: Response) => {
     const { driverId } = req.params;
     const driverRef = db.collection(COLLECTIONS.DRIVERS).doc(driverId);
-    const driverSnap = await driverRef.get();
+    const driverData = await db.runTransaction(async batch => {
+      const driverSnap = await batch.get(driverRef);
 
-    if (!driverSnap.exists) {
-      throw new AppError(`Driver with ID '${driverId}' not found`, 404, 'DRIVER_NOT_FOUND');
-    }
+      if (!driverSnap.exists) {
+        throw new AppError(`Driver with ID '${driverId}' not found`, 404, 'DRIVER_NOT_FOUND');
+      }
 
-    const driverData = driverSnap.data() as Driver;
+      const driverData = driverSnap.data() as Driver;
 
-    // Fail if driver is currently in an active / in_progress trip
-    const activeTripsSnap = await db
-      .collection(COLLECTIONS.TRIPS)
-      .where('driverId', '==', driverId)
-      .where('status', '==', 'in_progress')
-      .limit(1)
-      .get();
+      // Fail if driver is currently in an active / in_progress trip
+      if (driverSnap.get('authUid') || driverData.currentTripId) throw new AppError('Use account suspension or end the active trip first.', 409, 'DRIVER_ACCOUNT_MANAGED');
+      const activeTripsSnap = await batch.get(db
+        .collection(COLLECTIONS.TRIPS)
+        .where('driverId', '==', driverId)
+        .where('status', '==', 'in_progress')
+        .limit(1));
 
-    if (!activeTripsSnap.empty) {
-      throw new AppError(
-        'Cannot deactivate driver while an active in-progress trip is ongoing',
-        400,
-        'DRIVER_ACTIVE_TRIP_IN_PROGRESS'
-      );
-    }
+      if (!activeTripsSnap.empty) {
+        throw new AppError(
+          'Cannot deactivate driver while an active in-progress trip is ongoing',
+          400,
+          'DRIVER_ACTIVE_TRIP_IN_PROGRESS'
+        );
+      }
 
-    const now = new Date().toISOString();
-    const batch = db.batch();
+      const now = new Date().toISOString();
+      if (driverData.currentBusId) await batch.get(db.collection(COLLECTIONS.BUSES).doc(driverData.currentBusId));
 
-    batch.update(driverRef, {
-      status: 'inactive' as DriverStatus,
-      currentBusId: adminFirestoreDelete(),
-      updatedAt: now,
+      batch.update(driverRef, {
+        status: 'inactive' as DriverStatus,
+        currentBusId: adminFirestoreDelete(),
+        updatedAt: now,
     });
 
     // Also unassign from bus if assigned
@@ -407,7 +425,8 @@ router.delete(
       });
     }
 
-    await batch.commit();
+    return driverData;
+    });
 
     const updatedDriver = (await driverRef.get()).data() as Driver;
 
@@ -429,10 +448,7 @@ router.delete(
 );
 
 function adminFirestoreDelete() {
-  // Use admin FieldValue delete to safely unset fields
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const admin = require('firebase-admin');
-  return admin.firestore.FieldValue.delete();
+  return FieldValue.delete();
 }
 
 export default router;

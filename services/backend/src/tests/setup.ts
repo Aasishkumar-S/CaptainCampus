@@ -1,10 +1,15 @@
-// Test environment configuration and emulator flags
+import { assertTestFirebaseEnvironment, TEST_FIREBASE_HOSTS, TEST_FIREBASE_PROJECT } from '../config/testFirebase';
+
 process.env.NODE_ENV = 'test';
 process.env.PORT = '4001';
-process.env.FIREBASE_PROJECT_ID = 'captain-campus-test';
-process.env.FIREBASE_AUTH_EMULATOR_HOST = 'localhost:9099';
-process.env.FIREBASE_FIRESTORE_EMULATOR_HOST = 'localhost:8080';
-process.env.FIREBASE_DATABASE_EMULATOR_HOST = 'localhost:9000';
+if (process.env.CAPTAIN_CAMPUS_INTEGRATION !== '1') {
+  Object.assign(process.env, TEST_FIREBASE_HOSTS, { FIREBASE_PROJECT_ID: TEST_FIREBASE_PROJECT });
+}
+assertTestFirebaseEnvironment();
+for (const key of ['FIREBASE_SERVICE_ACCOUNT_PATH', 'FIREBASE_CLIENT_EMAIL', 'FIREBASE_PRIVATE_KEY',
+  'FIREBASE_DATABASE_URL', 'FIREBASE_CONFIG', 'GOOGLE_APPLICATION_CREDENTIALS']) {
+  delete process.env[key];
+}
 process.env.GPS_DEVICE_SECRET = 'test_device_secret';
 
 // Disable noisy logs during test runs

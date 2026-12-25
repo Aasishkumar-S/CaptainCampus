@@ -17,7 +17,9 @@ export const createStopSchema = z.object({
   facilities: z.array(z.string()).optional(),
 });
 
-export const updateStopSchema = createStopSchema.partial();
+export const updateStopSchema = createStopSchema.partial().extend({
+  status: createStopSchema.shape.status.removeDefault().optional(),
+});
 
 export type CreateStopInput = z.infer<typeof createStopSchema>;
 export type UpdateStopInput = z.infer<typeof updateStopSchema>;

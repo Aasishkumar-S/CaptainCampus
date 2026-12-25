@@ -11,6 +11,7 @@ class EtaModel extends Equatable {
   final bool isLiveEstimate;
   final DateTime? lastLocationUpdate;
   final bool isStale;
+  final bool isSimulated;
   final String confidence; // 'high' | 'medium' | 'low' | 'unavailable'
   final String source; // 'calculated' | 'routes_api' | 'timetable'
 
@@ -25,15 +26,20 @@ class EtaModel extends Equatable {
     this.isLiveEstimate = true,
     this.lastLocationUpdate,
     this.isStale = false,
+    this.isSimulated = false,
     this.confidence = 'high',
     this.source = 'calculated',
   });
 
   String get displayEta {
-    if (etaMinutes == null) return 'No live ETA';
-    if (etaMinutes! <= 0) return 'Arriving now';
-    if (etaMinutes == 1) return '1 min';
-    return '$etaMinutes mins';
+    final label = switch (etaMinutes) {
+      _ when isStale => 'GPS is stale. Arrival estimate unavailable',
+      null => 'Arrival estimate unavailable',
+      0 => 'Arriving now',
+      1 => '1 min',
+      final minutes => '$minutes mins',
+    };
+    return isSimulated ? 'Simulated · $label' : label;
   }
 
   factory EtaModel.fromJson(Map<String, dynamic> json) {
@@ -43,9 +49,9 @@ class EtaModel extends Equatable {
     }
 
     DateTime? lastUpdate;
-    if (json['lastLocationUpdate'] is int) {
-      lastUpdate = DateTime.fromMillisecondsSinceEpoch(
-          json['lastLocationUpdate'] as int);
+    if (json['lastLocationUpdate'] case final int timestamp
+        when timestamp > 0) {
+      lastUpdate = DateTime.fromMillisecondsSinceEpoch(timestamp);
     } else if (json['lastLocationUpdate'] is String) {
       lastUpdate = DateTime.tryParse(json['lastLocationUpdate'] as String);
     }
@@ -58,9 +64,10 @@ class EtaModel extends Equatable {
       routeCode: json['routeCode'] as String? ?? '',
       etaMinutes: (json['etaMinutes'] as num?)?.toInt(),
       estimatedArrivalTime: arrivalTime,
-      isLiveEstimate: json['isLiveEstimate'] as bool? ?? true,
+      isLiveEstimate: json['isLiveEstimate'] == true,
       lastLocationUpdate: lastUpdate,
       isStale: json['isStale'] as bool? ?? false,
+      isSimulated: json['isSimulated'] == true,
       confidence: json['confidence'] as String? ?? 'high',
       source: json['source'] as String? ?? 'calculated',
     );
@@ -78,6 +85,7 @@ class EtaModel extends Equatable {
       'isLiveEstimate': isLiveEstimate,
       'lastLocationUpdate': lastLocationUpdate?.millisecondsSinceEpoch,
       'isStale': isStale,
+      'isSimulated': isSimulated,
       'confidence': confidence,
       'source': source,
     };
@@ -95,6 +103,7 @@ class EtaModel extends Equatable {
         isLiveEstimate,
         lastLocationUpdate,
         isStale,
+        isSimulated,
         confidence,
         source,
       ];

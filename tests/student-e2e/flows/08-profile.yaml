@@ -1,0 +1,32 @@
+appId: com.captaincampus.student
+name: Student profile and notification preferences
+---
+- runFlow: ../steps/home.yaml
+- tapOn: '(?s)^Profile\nTab 5 of 5$'
+- assertVisible: "My Profile"
+- assertVisible: "(?s).*Synthetic Eligible Student.*"
+- tapOn: "(?s).*Notification Preferences.*"
+- assertVisible: "(?s).*Unavailable in this environment\\..*"
+- assertVisible: "(?s).*Campus announcements.*"
+- assertNotVisible: "Open system settings"
+- runFlow:
+    when:
+      visible:
+        text: "(?s).*Campus announcements.*"
+        checked: false
+    commands:
+      - tapOn: "(?s).*Campus announcements.*"
+- assertVisible:
+    text: "(?s).*Campus announcements.*"
+    checked: true
+- tapOn: "(?s).*Campus announcements.*"
+- assertVisible: "Preference saved."
+- pressKey: Back
+- tapOn: "(?s).*Notification Preferences.*"
+- assertVisible:
+    text: "(?s).*Campus announcements.*"
+    checked: false
+- tapOn: "(?s).*Campus announcements.*"
+- assertVisible: "Preference saved."
+- pressKey: Back
+- assertVisible: "My Profile"

@@ -4,7 +4,7 @@ const FIVE_MINUTES_MS = 5 * 60 * 1000;
 const ONE_MINUTE_FUTURE_MS = 60 * 1000;
 
 export const telemetryPayloadSchema = z.object({
-  busId: z.string().min(1, 'Bus ID is required'),
+  busId: z.string().min(1, 'Bus ID is required').max(256).regex(/^[^.#$\[\]/]+$/),
   latitude: z
     .number()
     .min(-90, 'Latitude must be between -90 and 90')

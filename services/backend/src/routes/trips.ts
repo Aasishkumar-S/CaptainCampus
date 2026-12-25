@@ -1,5 +1,8 @@
+import type * as FirebaseFirestore from 'firebase-admin/firestore';
+import { FieldValue } from 'firebase-admin/firestore';
 import { Router, Request, Response } from 'express';
 import { db } from '../config/firebase';
+import { stopTracking, withTrackingTransition } from '../services/driverTracking';
 import { verifyFirebaseToken } from '../middleware/auth';
 import { requireAdmin } from '../middleware/rbac';
 import { asyncHandler, AppError } from '../middleware/errorHandler';
@@ -18,7 +21,9 @@ import {
   Driver,
   Route,
 } from '@captain-campus/shared_types';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { kolkataDate } from '../utils/reportPeriod';
 
 const router = Router();
 
@@ -31,7 +36,12 @@ router.get(
   verifyFirebaseToken,
   requireAdmin,
   asyncHandler(async (req: Request, res: Response) => {
-    const { status, busId, routeId, driverId, date } = req.query;
+    const { status, busId, routeId, driverId, date, search } = z.object({
+      status: z.enum(['scheduled', 'in_progress', 'completed', 'cancelled', 'delayed']).optional(),
+      busId: z.string().max(256).optional(), routeId: z.string().max(256).optional(), driverId: z.string().max(256).optional(),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}(?:T.*)?$/).optional(),
+      search: z.string().trim().max(120).default(''),
+    }).parse(req.query);
     const page = Math.max(1, parseInt(req.query.page as string, 10) || 1);
     const pageSize = Math.max(1, Math.min(100, parseInt(req.query.pageSize as string, 10) || 20));
 
@@ -56,14 +66,32 @@ router.get(
       trips.push(doc.data() as Trip);
     });
 
-    // In-memory filter for date if supplied (matches scheduledStart starting with date prefix)
-    if (date && typeof date === 'string') {
+    if (date) {
       const datePrefix = date.split('T')[0];
-      trips = trips.filter((t) => (t.scheduledStart || '').startsWith(datePrefix));
+      trips = trips.filter((trip) => {
+        const time = Date.parse(trip.scheduledStart);
+        return Number.isFinite(time) && kolkataDate(time) === datePrefix;
+      });
+    }
+    if (search && trips.length) {
+      const [buses, drivers, routes] = await Promise.all([
+        db.collection(COLLECTIONS.BUSES).select('busNumber', 'registrationNumber').get(),
+        db.collection(COLLECTIONS.DRIVERS).select('name').get(),
+        db.collection(COLLECTIONS.ROUTES).select('routeName', 'routeCode').get(),
+      ]);
+      const labels = (docs: FirebaseFirestore.QueryDocumentSnapshot[], fields: string[]) =>
+        new Map(docs.map((doc) => [doc.id, fields.map((field) => doc.get(field)).filter(Boolean).join(' ').toLowerCase()]));
+      const busLabels = labels(buses.docs, ['busNumber', 'registrationNumber']);
+      const driverNames = labels(drivers.docs, ['name']);
+      const routeLabels = labels(routes.docs, ['routeName', 'routeCode']);
+      const term = search.toLowerCase();
+      trips = trips.filter((trip) => [busLabels.get(trip.busId), driverNames.get(trip.driverId), routeLabels.get(trip.routeId)]
+        .some((value) => value?.includes(term)));
     }
 
     // Sort by scheduledStart desc
-    trips.sort((a, b) => (b.scheduledStart || '').localeCompare(a.scheduledStart || ''));
+    trips.sort((a, b) => (Date.parse(b.scheduledStart) || 0) - (Date.parse(a.scheduledStart) || 0)
+      || (a.tripId ?? '').localeCompare(b.tripId ?? ''));
 
     const total = trips.length;
     const startIndex = (page - 1) * pageSize;
@@ -173,7 +201,7 @@ router.post(
     'BUS_ROUTE_MISMATCH'
   );
 }
-    const tripId = uuidv4();
+    const tripId = randomUUID();
     const now = new Date().toISOString();
 
 const newTrip: Trip = {
@@ -181,11 +209,11 @@ const newTrip: Trip = {
   busId: validatedData.busId,
   driverId: validatedData.driverId,
   routeId: validatedData.routeId,
-  scheduledStart: validatedData.scheduledStart,
+  scheduledStart: new Date(validatedData.scheduledStart).toISOString(),
   status: 'scheduled',
 
   ...(validatedData.scheduledEnd != null && {
-    scheduledEnd: validatedData.scheduledEnd,
+    scheduledEnd: new Date(validatedData.scheduledEnd).toISOString(),
   }),
 
   ...(validatedData.notes?.trim() && {
@@ -228,47 +256,62 @@ router.patch(
   asyncHandler(async (req: Request, res: Response) => {
     const { tripId } = req.params;
     const tripRef = db.collection(COLLECTIONS.TRIPS).doc(tripId);
-    const tripSnap = await tripRef.get();
+    const tripData = await db.runTransaction(async (batch) => {
+      const tripSnap = await batch.get(tripRef);
 
-    if (!tripSnap.exists) {
-      throw new AppError(`Trip with ID '${tripId}' not found`, 404, 'TRIP_NOT_FOUND');
-    }
+      if (!tripSnap.exists) {
+        throw new AppError(`Trip with ID '${tripId}' not found`, 404, 'TRIP_NOT_FOUND');
+      }
 
-    const tripData = tripSnap.data() as Trip;
-    if (tripData.status !== 'scheduled' && tripData.status !== 'delayed') {
-      throw new AppError(
-        `Cannot start trip with status '${tripData.status}'. Trip must be scheduled or delayed.`,
-        400,
-        'INVALID_TRIP_STATUS'
-      );
-    }
+      const tripData = tripSnap.data() as Trip;
+      if (tripData.status !== 'scheduled' && tripData.status !== 'delayed') {
+        throw new AppError(
+          `Cannot start trip with status '${tripData.status}'. Trip must be scheduled or delayed.`,
+          400,
+          'INVALID_TRIP_STATUS'
+        );
+      }
 
-    const now = new Date().toISOString();
-    const batch = db.batch();
+      const now = new Date().toISOString();
 
-    // Update trip
-    batch.update(tripRef, {
-      status: 'in_progress' as TripStatus,
-      actualStart: now,
-      updatedAt: now,
+      const busRef = db.collection(COLLECTIONS.BUSES).doc(tripData.busId);
+      const driverRef = db.collection(COLLECTIONS.DRIVERS).doc(tripData.driverId);
+      const [bus, driver] = await Promise.all([batch.get(busRef), batch.get(driverRef)]);
+      if (bus.get('trackingSource') === 'mobile_gps') throw new AppError('The paired driver must confirm GPS readiness and start this trip.', 409, 'DRIVER_START_REQUIRED');
+      if (!bus.exists || !driver.exists || bus.get('currentTripId') || driver.get('currentTripId')) throw new AppError('Bus or driver already in an active trip.', 409, 'ACTIVE_TRIP');
+      if (driver.get('authUid') && (driver.get('status') !== 'active' || driver.get('currentBusId') !== bus.id || bus.get('driverId') !== driver.id)) {
+        throw new AppError('The assigned driver account is unavailable.', 403, 'DRIVER_NOT_ACTIVE');
+      }
+      const [busyBus, busyDriver] = await Promise.all([
+        batch.get(db.collection(COLLECTIONS.TRIPS).where('busId', '==', bus.id).where('status', '==', 'in_progress').limit(1)),
+        batch.get(db.collection(COLLECTIONS.TRIPS).where('driverId', '==', driver.id).where('status', '==', 'in_progress').limit(1)),
+      ]);
+      if (!busyBus.empty || !busyDriver.empty) throw new AppError('Bus or driver already in an active trip.', 409, 'ACTIVE_TRIP');
+
+      // Update trip
+      batch.update(tripRef, {
+        status: 'in_progress' as TripStatus,
+        actualStart: now,
+        updatedAt: now,
+      });
+
+      // Update bus
+
+      batch.update(busRef, {
+        currentTripId: tripId,
+        currentRouteId: tripData.routeId,
+        updatedAt: now,
+      });
+
+      // Update driver
+
+      batch.update(driverRef, {
+        currentTripId: tripId,
+        updatedAt: now,
+      });
+
+      return tripData;
     });
-
-    // Update bus
-    const busRef = db.collection(COLLECTIONS.BUSES).doc(tripData.busId);
-    batch.update(busRef, {
-      currentTripId: tripId,
-      currentRouteId: tripData.routeId,
-      updatedAt: now,
-    });
-
-    // Update driver
-    const driverRef = db.collection(COLLECTIONS.DRIVERS).doc(tripData.driverId);
-    batch.update(driverRef, {
-      currentTripId: tripId,
-      updatedAt: now,
-    });
-
-    await batch.commit();
 
     const updatedTrip = (await tripRef.get()).data() as Trip;
 
@@ -303,43 +346,55 @@ router.patch(
   asyncHandler(async (req: Request, res: Response) => {
     const { tripId } = req.params;
     const tripRef = db.collection(COLLECTIONS.TRIPS).doc(tripId);
-    const tripSnap = await tripRef.get();
+    const initial = await tripRef.get();
+    if (!initial.exists) throw new AppError('Trip not found.', 404, 'TRIP_NOT_FOUND');
+    const initialTrip = initial.data() as Trip;
+    const finish = async (batch: FirebaseFirestore.Transaction, fenced: boolean) => {
+      const tripSnap = await batch.get(tripRef);
 
-    if (!tripSnap.exists) {
-      throw new AppError(`Trip with ID '${tripId}' not found`, 404, 'TRIP_NOT_FOUND');
-    }
+      if (!tripSnap.exists) {
+        throw new AppError(`Trip with ID '${tripId}' not found`, 404, 'TRIP_NOT_FOUND');
+      }
 
-    const tripData = tripSnap.data() as Trip;
-    if (tripData.status !== 'in_progress') {
-      throw new AppError(
-        `Cannot end trip with status '${tripData.status}'. Only in-progress trips can be ended.`,
-        400,
-        'INVALID_TRIP_STATUS'
-      );
-    }
+      const tripData = tripSnap.data() as Trip;
+      if (tripData.status === 'in_progress' && !fenced) throw new AppError('Trip state changed. Refresh and retry.', 409, 'TRACKING_VERSION_CHANGED');
+      if (tripData.status !== 'in_progress') {
+        throw new AppError(
+          `Cannot end trip with status '${tripData.status}'. Only in-progress trips can be ended.`,
+          400,
+          'INVALID_TRIP_STATUS'
+        );
+      }
 
-    const now = new Date().toISOString();
-    const batch = db.batch();
+      const now = new Date().toISOString();
 
-    batch.update(tripRef, {
-      status: 'completed' as TripStatus,
-      actualEnd: now,
-      updatedAt: now,
-    });
+      batch.update(tripRef, {
+        status: 'completed' as TripStatus,
+        actualEnd: now,
+        updatedAt: now,
+      });
 
-    const busRef = db.collection(COLLECTIONS.BUSES).doc(tripData.busId);
-    batch.update(busRef, {
-      currentTripId: adminFirestoreDelete(),
-      updatedAt: now,
-    });
+      const busRef = db.collection(COLLECTIONS.BUSES).doc(tripData.busId);
+      batch.update(busRef, {
+        currentTripId: adminFirestoreDelete(),
+        updatedAt: now,
+      });
 
-    const driverRef = db.collection(COLLECTIONS.DRIVERS).doc(tripData.driverId);
-    batch.update(driverRef, {
-      currentTripId: adminFirestoreDelete(),
-      updatedAt: now,
-    });
+      const driverRef = db.collection(COLLECTIONS.DRIVERS).doc(tripData.driverId);
+      batch.update(driverRef, {
+        currentTripId: adminFirestoreDelete(),
+        updatedAt: now,
+      });
 
-    await batch.commit();
+      stopTracking(batch, tripData.driverId, 'trip_ended');
+      return tripData;
+    };
+    const tripData = initialTrip.status === 'in_progress' && initialTrip.driverId
+      ? await withTrackingTransition(initialTrip.driverId, 'trip_ended', async tx => {
+          const current = await tx.get(tripRef);
+          if (current.get('status') !== 'in_progress' || current.get('driverId') !== initialTrip.driverId) throw new AppError('Trip state changed. Refresh and retry.', 409, 'TRACKING_VERSION_CHANGED');
+        }, async tx => ({ result: await finish(tx, true) }), true)
+      : await db.runTransaction(tx => finish(tx, false));
 
     const updatedTrip = (await tripRef.get()).data() as Trip;
 
@@ -375,50 +430,60 @@ router.patch(
     const validatedData = cancelTripSchema.parse(req.body);
 
     const tripRef = db.collection(COLLECTIONS.TRIPS).doc(tripId);
-    const tripSnap = await tripRef.get();
+    const initial = await tripRef.get();
+    if (!initial.exists) throw new AppError('Trip not found.', 404, 'TRIP_NOT_FOUND');
+    const initialTrip = initial.data() as Trip;
+    const finish = async (batch: FirebaseFirestore.Transaction, fenced: boolean) => {
+      const tripSnap = await batch.get(tripRef);
 
-    if (!tripSnap.exists) {
-      throw new AppError(`Trip with ID '${tripId}' not found`, 404, 'TRIP_NOT_FOUND');
-    }
+      if (!tripSnap.exists) {
+        throw new AppError(`Trip with ID '${tripId}' not found`, 404, 'TRIP_NOT_FOUND');
+      }
 
-    const tripData = tripSnap.data() as Trip;
-    if (tripData.status === 'completed' || tripData.status === 'cancelled') {
-      throw new AppError(
-        `Cannot cancel trip that is already ${tripData.status}`,
-        400,
-        'INVALID_TRIP_STATUS'
-      );
-    }
+      const tripData = tripSnap.data() as Trip;
+      if (tripData.status === 'in_progress' && !fenced) throw new AppError('Trip state changed. Refresh and retry.', 409, 'TRACKING_VERSION_CHANGED');
+      if (tripData.status === 'completed' || tripData.status === 'cancelled') {
+        throw new AppError(
+          `Cannot cancel trip that is already ${tripData.status}`,
+          400,
+          'INVALID_TRIP_STATUS'
+        );
+      }
 
-    const now = new Date().toISOString();
-    const batch = db.batch();
+      const now = new Date().toISOString();
 
-    const updatePayload: Partial<Trip> = {
-      status: 'cancelled',
-      notes: validatedData.reason
-        ? `${tripData.notes ? tripData.notes + ' | ' : ''}Cancellation reason: ${validatedData.reason}`
-        : tripData.notes,
-      updatedAt: now,
+      const updatePayload: Partial<Trip> = {
+        status: 'cancelled',
+        ...(validatedData.reason ? { notes: `${tripData.notes ? tripData.notes + ' | ' : ''}Cancellation reason: ${validatedData.reason}` } : {}),
+        updatedAt: now,
+      };
+
+      batch.update(tripRef, updatePayload);
+
+      // If it was in progress, clear active bus and driver trip references
+      if (tripData.status === 'in_progress') {
+        stopTracking(batch, tripData.driverId, 'trip_cancelled');
+        const busRef = db.collection(COLLECTIONS.BUSES).doc(tripData.busId);
+        batch.update(busRef, {
+          currentTripId: adminFirestoreDelete(),
+          updatedAt: now,
+        });
+
+        const driverRef = db.collection(COLLECTIONS.DRIVERS).doc(tripData.driverId);
+        batch.update(driverRef, {
+          currentTripId: adminFirestoreDelete(),
+          updatedAt: now,
+        });
+      }
+
+      return tripData;
     };
-
-    batch.update(tripRef, updatePayload);
-
-    // If it was in progress, clear active bus and driver trip references
-    if (tripData.status === 'in_progress') {
-      const busRef = db.collection(COLLECTIONS.BUSES).doc(tripData.busId);
-      batch.update(busRef, {
-        currentTripId: adminFirestoreDelete(),
-        updatedAt: now,
-      });
-
-      const driverRef = db.collection(COLLECTIONS.DRIVERS).doc(tripData.driverId);
-      batch.update(driverRef, {
-        currentTripId: adminFirestoreDelete(),
-        updatedAt: now,
-      });
-    }
-
-    await batch.commit();
+    const tripData = initialTrip.status === 'in_progress' && initialTrip.driverId
+      ? await withTrackingTransition(initialTrip.driverId, 'trip_cancelled', async tx => {
+          const current = await tx.get(tripRef);
+          if (current.get('status') !== 'in_progress' || current.get('driverId') !== initialTrip.driverId) throw new AppError('Trip state changed. Refresh and retry.', 409, 'TRACKING_VERSION_CHANGED');
+        }, async tx => ({ result: await finish(tx, true) }), true)
+      : await db.runTransaction(tx => finish(tx, false));
 
     const updatedTrip = (await tripRef.get()).data() as Trip;
 
@@ -452,32 +517,35 @@ router.patch(
     const validatedData = delayTripSchema.parse(req.body);
 
     const tripRef = db.collection(COLLECTIONS.TRIPS).doc(tripId);
-    const tripSnap = await tripRef.get();
+    const tripData = await db.runTransaction(async (batch) => {
+      const tripSnap = await batch.get(tripRef);
 
-    if (!tripSnap.exists) {
-      throw new AppError(`Trip with ID '${tripId}' not found`, 404, 'TRIP_NOT_FOUND');
-    }
+      if (!tripSnap.exists) {
+        throw new AppError(`Trip with ID '${tripId}' not found`, 404, 'TRIP_NOT_FOUND');
+      }
 
-    const tripData = tripSnap.data() as Trip;
-    if (tripData.status === 'completed' || tripData.status === 'cancelled') {
-      throw new AppError(
-        `Cannot delay trip that is already ${tripData.status}`,
-        400,
-        'INVALID_TRIP_STATUS'
-      );
-    }
+      const tripData = tripSnap.data() as Trip;
+      if (tripData.status === 'completed' || tripData.status === 'cancelled') {
+        throw new AppError(
+          `Cannot delay trip that is already ${tripData.status}`,
+          400,
+          'INVALID_TRIP_STATUS'
+        );
+      }
 
-    const now = new Date().toISOString();
-    const updatePayload: Partial<Trip> = {
-      status: tripData.status === 'in_progress' ? 'in_progress' : 'delayed',
-      delayMinutes: (tripData.delayMinutes || 0) + validatedData.delayMinutes,
-      notes: validatedData.reason
-        ? `${tripData.notes ? tripData.notes + ' | ' : ''}Delay: +${validatedData.delayMinutes}m (${validatedData.reason})`
-        : tripData.notes,
-      updatedAt: now,
-    };
+      const now = new Date().toISOString();
+      const updatePayload: Partial<Trip> = {
+        status: tripData.status === 'in_progress' ? 'in_progress' : 'delayed',
+        delayMinutes: (tripData.delayMinutes || 0) + validatedData.delayMinutes,
+        notes: validatedData.reason
+          ? `${tripData.notes ? tripData.notes + ' | ' : ''}Delay: +${validatedData.delayMinutes}m (${validatedData.reason})`
+          : tripData.notes,
+        updatedAt: now,
+      };
 
-    await tripRef.update(updatePayload);
+      batch.update(tripRef, updatePayload);
+      return tripData;
+    });
 
     const updatedTrip = (await tripRef.get()).data() as Trip;
 
@@ -499,9 +567,7 @@ router.patch(
 );
 
 function adminFirestoreDelete() {
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const admin = require('firebase-admin');
-  return admin.firestore.FieldValue.delete();
+  return FieldValue.delete();
 }
 
 export default router;

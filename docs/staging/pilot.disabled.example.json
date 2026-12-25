@@ -1,0 +1,15 @@
+{
+  "enabled": false,
+  "observedAt": 0,
+  "expiresAt": 0,
+  "usage": {
+    "reads": 0, "writes": 0, "firestoreBytes": 0, "connections": 0,
+    "databaseBytes": 0, "downloads": 0, "outbound": 0
+  },
+  "projected": {
+    "reads": 0, "writes": 0, "firestoreBytes": 0, "connections": 0,
+    "databaseBytes": 0, "downloads": 0, "outbound": 0
+  },
+  "permitPush": false,
+  "pushes": 0
+}

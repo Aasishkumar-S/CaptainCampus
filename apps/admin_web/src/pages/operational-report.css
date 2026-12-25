@@ -1,0 +1,16 @@
+.print-report { display: none; }
+@media print {
+  @page {
+    size: A4;
+    margin: 14mm;
+    @bottom-center { content: "Page " counter(page); }
+  }
+  body:has(.print-report) #root { display: none; }
+  .print-report { display: block; color: black; background: white; font: 11pt system-ui, sans-serif; }
+  .print-report h2, .print-report h3 { break-after: avoid; }
+  .print-report table { width: 100%; border-collapse: collapse; margin-bottom: 10mm; }
+  .print-report th, .print-report td { text-align: left; padding: 4px; border-bottom: 1px solid #bbb; overflow-wrap: anywhere; }
+  .print-report thead { display: table-header-group; }
+  .print-report tr { break-inside: avoid; }
+  .print-report caption { text-align: left; font-weight: 700; padding-bottom: 4px; }
+}

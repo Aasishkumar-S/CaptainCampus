@@ -2,6 +2,40 @@ import { Request, Response, NextFunction } from 'express';
 import { auth, db } from '../config/firebase';
 import { COLLECTIONS, UserRole, UserStatus } from '@captain-campus/shared_types';
 import { AppError } from './errorHandler';
+import { deviceTokenHash, gpsCredentialCollection, matchesDeviceHash, provisionedDeviceMode } from '../utils/deviceCredentials';
+
+// Each request verifies its signed JWT. Only successful revocation checks for
+// active student reads are shared briefly, without retaining bearer tokens.
+const revocationWindowMs = 30_000;
+const maxRevocationEntries = 4096;
+const checkedSessions = new Map<string, number>();
+const pendingChecks = new Map<string, Promise<void>>();
+
+async function verifyRevocation(token: string, decoded: { uid: string; auth_time?: number; exp?: number }, cacheRead: boolean) {
+  const key = `${decoded.uid}:${decoded.auth_time}`;
+  if (!cacheRead || !Number.isFinite(decoded.auth_time) || !Number.isFinite(decoded.exp)) {
+    try { await auth.verifyIdToken(token, true); }
+    catch (error) { checkedSessions.delete(key); throw error; }
+    return;
+  }
+  const now = Date.now();
+  const checked = checkedSessions.get(key);
+  if (checked !== undefined && checked > now) return;
+  checkedSessions.delete(key);
+  const pending = pendingChecks.get(key);
+  if (pending) return pending;
+  const check = (async () => {
+    await auth.verifyIdToken(token, true);
+    // Expiry is anchored before the external check, never extended by a cache hit.
+    const expiresAt = Math.min(now + revocationWindowMs, decoded.exp! * 1000);
+    if (expiresAt > Date.now()) {
+      if (checkedSessions.size >= maxRevocationEntries) checkedSessions.delete(checkedSessions.keys().next().value!);
+      checkedSessions.set(key, expiresAt);
+    }
+  })();
+  if (pendingChecks.size < maxRevocationEntries) pendingChecks.set(key, check);
+  try { await check; } finally { if (pendingChecks.get(key) === check) pendingChecks.delete(key); }
+}
 
 /**
  * Verifies Firebase ID Token in Authorization header (Bearer <token>).
@@ -39,9 +73,12 @@ export async function verifyFirebaseToken(
     if (userDocSnap.exists) {
       const userData = userDocSnap.data();
       const status: UserStatus = userData?.status || 'active';
+      if (typeof userData?.sessionRevokedAt === 'number' && decodedToken.auth_time <= userData.sessionRevokedAt) {
+        return next(new AppError('Firebase ID token has been revoked', 401, 'TOKEN_REVOKED'));
+      }
 
       // Check if user is disabled / suspended
-      if (status === 'suspended' || status === 'inactive') {
+      if (status !== 'active') {
         return next(
           new AppError('Your account has been suspended or deactivated', 403, 'ACCOUNT_DISABLED')
         );
@@ -49,9 +86,14 @@ export async function verifyFirebaseToken(
 
       role = userData?.role as UserRole;
     } else {
-      // Role may default or be set in custom claims
-      role = (decodedToken.role as UserRole) || 'student';
+      // Missing profiles are permitted for student registration only as an
+      // unprivileged identity. A stale custom claim cannot grant admin access.
+      role = 'student';
     }
+
+    if (role === 'driver') return next(new AppError('Use the driver API.', 403, 'FORBIDDEN'));
+
+    await verifyRevocation(token, decodedToken, req.method === 'GET' && role === 'student' && userDocSnap.exists);
 
     req.user = {
       uid,
@@ -65,10 +107,17 @@ export async function verifyFirebaseToken(
     if (error?.code === 'auth/id-token-expired') {
       return next(new AppError('Firebase ID token has expired', 401, 'TOKEN_EXPIRED'));
     }
-    if (error?.code === 'auth/id-token-revoked') {
+    if (error?.code === 'auth/id-token-revoked' || error?.code === 'auth/user-not-found') {
       return next(new AppError('Firebase ID token has been revoked', 401, 'TOKEN_REVOKED'));
     }
-    return next(new AppError(error?.message || 'Invalid authentication token', 401, 'INVALID_TOKEN'));
+    if (error?.code === 'auth/user-disabled') {
+      return next(new AppError('User account is disabled', 403, 'ACCOUNT_DISABLED'));
+    }
+    if (['auth/internal-error', 'auth/network-request-failed', 'auth/too-many-requests', 'app/network-error'].includes(error?.code) ||
+        [4, 8, 13, 14].includes(error?.code)) {
+      return next(new AppError('Authentication service temporarily unavailable.', 503, 'AUTH_UNAVAILABLE'));
+    }
+    return next(new AppError('Invalid authentication token', 401, 'INVALID_TOKEN'));
   }
 }
 
@@ -102,10 +151,15 @@ export async function optionalAuth(
 
     if (userDocSnap.exists) {
       const userData = userDocSnap.data();
+      if ((userData?.status ?? 'active') !== 'active') return next();
+      if (typeof userData?.sessionRevokedAt === 'number' && decodedToken.auth_time <= userData.sessionRevokedAt) return next();
       role = userData?.role as UserRole;
     } else {
-      role = (decodedToken.role as UserRole) || 'student';
+      role = 'student';
     }
+
+    if (role === 'driver') return next();
+    await verifyRevocation(token, decodedToken, role === 'student' && userDocSnap.exists);
 
     req.user = {
       uid,
@@ -130,31 +184,49 @@ export async function verifyDeviceToken(
   res: Response,
   next: NextFunction
 ): Promise<void> {
-  const deviceToken = (req.headers['x-device-token'] as string) || (req.headers['x-api-key'] as string);
-  const deviceIdHeader = req.headers['x-device-id'] as string;
+  const deviceToken = req.headers['x-device-token'] || req.headers['x-api-key'];
+  const deviceIdHeader = req.headers['x-device-id'];
 
-  if (!deviceToken) {
+  if (typeof deviceToken !== 'string' || !deviceToken) {
     return next(new AppError('Device authorization token missing (X-Device-Token header)', 401, 'UNAUTHORIZED_DEVICE'));
   }
 
-  const configuredSecret = process.env.GPS_DEVICE_SECRET || 'change_this_to_a_long_random_secret_in_production';
+  const legacyEnabled = process.env.GPS_DISABLE_LEGACY_CREDENTIALS !== 'true';
+  const configuredSecret = legacyEnabled ? process.env.GPS_DEVICE_SECRET : undefined;
+  const shared = !!configuredSecret && matchesDeviceHash(deviceToken, deviceTokenHash(configuredSecret));
 
-  // 1. Check against shared secret
-  if (deviceToken === configuredSecret) {
-    req.deviceId = deviceIdHeader || 'device_secret_auth';
+  if (shared && !deviceIdHeader) {
+    req.deviceId = 'device_secret_auth';
     return next();
   }
 
-  // 2. Check against Firestore gpsDevices registry if deviceId is provided
-  if (deviceIdHeader) {
+  if (typeof deviceIdHeader === 'string' && deviceIdHeader !== 'device_secret_auth' &&
+      /^[A-Za-z0-9_-]{1,256}$/.test(deviceIdHeader)) {
     try {
       const deviceDoc = await db.collection(COLLECTIONS.GPS_DEVICES).doc(deviceIdHeader).get();
       if (deviceDoc.exists) {
         const data = deviceDoc.data();
-        if (data?.token === deviceToken || data?.status === 'active') {
+        const provisioned = data?.credentialMode === provisionedDeviceMode;
+        const hash = provisioned
+          ? (await db.collection(gpsCredentialCollection).doc(deviceIdHeader).get()).get('tokenHash')
+          : undefined;
+        const legacyToken = data?.token;
+        const validToken = provisioned
+          ? matchesDeviceHash(deviceToken, hash)
+          : shared || (legacyEnabled && typeof legacyToken === 'string' &&
+            matchesDeviceHash(deviceToken, deviceTokenHash(legacyToken)));
+        if (validToken && data?.status === 'active' && typeof data.assignedBusId === 'string' && data.assignedBusId) {
           req.deviceId = deviceIdHeader;
+          req.registeredDeviceBusId = data.assignedBusId;
+          req.provisionedDevice = provisioned;
+          req.simulationDevice = data.deviceType === 'simulator';
+          req.registeredDeviceType = data.deviceType;
+          req.registeredDeviceLastSeenAt = typeof data.lastSeenAt === 'number' ? data.lastSeenAt : 0;
           return next();
         }
+      } else if (shared) {
+        req.deviceId = deviceIdHeader;
+        return next();
       }
     } catch {
       // Continue to error return

@@ -40,6 +40,13 @@ const mockRtdbRef = {
 jest.mock('../config/firebase', () => ({
   db: {
     collection: jest.fn(() => mockCollectionRef),
+    runTransaction: async (operation: (transaction: any) => Promise<unknown>) => operation({
+      get: async () => {
+        const snapshot = await mockDocGet();
+        return { ...snapshot, get: (field: string) => snapshot.data?.()?.[field] };
+      },
+      update: (_ref: unknown, values: unknown) => mockDocUpdate(values),
+    }),
   },
   rtdb: {
     ref: jest.fn(() => mockRtdbRef),
@@ -51,6 +58,10 @@ jest.mock('../config/firebase', () => ({
 
 jest.mock('../utils/auditLogger', () => ({
   writeAuditLog: jest.fn().mockResolvedValue(undefined),
+}));
+
+jest.mock('../utils/transitLocations', () => ({
+  getTransitLocations: jest.fn().mockResolvedValue({}),
 }));
 
 // Mock middlewares to test router logic directly with different user credentials
@@ -75,6 +86,7 @@ jest.mock('../middleware/auth', () => ({
 }));
 
 jest.mock('../middleware/rbac', () => ({
+  ...jest.requireActual('../middleware/rbac'),
   requireAdmin: (req: any, res: any, next: any) => {
     if (!req.user || (req.user.role !== 'admin' && req.user.role !== 'super_admin')) {
       return res.status(403).json({
@@ -185,9 +197,7 @@ describe('Buses Route Suite', () => {
     };
 
     mockGet.mockResolvedValueOnce({
-      forEach: (callback: any) => {
-        callback({ data: () => mockBus1 });
-      },
+      docs: [{ id: mockBus1.busId, data: () => mockBus1 }],
     });
 
     const res = await executeRequest(app, 'GET', '/buses');
@@ -248,6 +258,7 @@ describe('Buses Route Suite', () => {
     expect(res.body.success).toBe(true);
     expect(res.body.data.busNumber).toBe('B102');
     expect(res.body.data.registrationNumber).toBe('KA01CD5678');
+    expect(res.body.data.trackingSource).toBe('unconfigured');
     expect(mockDocSet).toHaveBeenCalled();
   });
 
@@ -293,6 +304,14 @@ describe('Buses Route Suite', () => {
     expect(res.body.error.code).toBe('FORBIDDEN');
   });
 
+  it('blocks changing the assigned device of an active ESP32 bus', async () => {
+    const snapshot = { exists: true, data: () => ({ trackingSource: 'esp32', currentTripId: 'trip', gpsDeviceId: 'device' }) };
+    mockDocGet.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(snapshot);
+    const res = await executeRequest(app, 'PATCH', '/buses/bus-1', { gpsDeviceId: 'other-device' });
+    expect(res.status).toBe(409);
+    expect(mockDocUpdate).not.toHaveBeenCalled();
+  });
+
   // Case 7: DELETE /buses/:busId - Soft delete bus (status: decommissioned)
   it('Case 7: DELETE /buses/:busId deactivates bus and sets decommissioned', async () => {
     const existingBus = {
@@ -307,6 +326,7 @@ describe('Buses Route Suite', () => {
       exists: true,
       data: () => existingBus,
     });
+    mockDocGet.mockResolvedValueOnce({ exists: true, data: () => existingBus });
     mockDocUpdate.mockResolvedValueOnce(undefined);
 
     const res = await executeRequest(app, 'DELETE', '/buses/bus-to-delete');

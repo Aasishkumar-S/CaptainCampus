@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../config/firebase';
 import { verifyFirebaseToken } from '../middleware/auth';
-import { requireAdmin } from '../middleware/rbac';
+import { isAdminCatalog, requireAdmin, requireCatalogAccess } from '../middleware/rbac';
 import { asyncHandler, AppError } from '../middleware/errorHandler';
 import { successResponse } from '../utils/responseHelpers';
 import { writeAuditLog } from '../utils/auditLogger';
@@ -12,7 +12,7 @@ import {
   RouteSummary,
   StopSequenceEntry,
 } from '@captain-campus/shared_types';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'node:crypto';
 
 const router = Router();
 
@@ -21,16 +21,19 @@ const router = Router();
  * Checks that sequence numbers start at 1, are consecutive without gaps or duplicates,
  * and that originStopId and destinationStopId match sequence start/end.
  */
-function validateStopSequenceContinuity(
+async function validateStopSequenceContinuity(
   stopSequence: StopSequenceEntry[],
   originStopId?: string,
   destinationStopId?: string
-): void {
+): Promise<StopSequenceEntry[]> {
   if (stopSequence.length < 2) {
     throw new AppError('A route must contain at least 2 stops in its sequence', 400, 'INVALID_SEQUENCE');
   }
 
   const sorted = [...stopSequence].sort((a, b) => a.sequence - b.sequence);
+  if (new Set(sorted.map((entry) => entry.stopId)).size !== sorted.length) {
+    throw new AppError('Each stop may be assigned only once', 400, 'DUPLICATE_ROUTE_STOP');
+  }
 
   for (let i = 0; i < sorted.length; i++) {
     if (sorted[i].sequence !== i + 1) {
@@ -57,6 +60,11 @@ function validateStopSequenceContinuity(
       'INVALID_DESTINATION_STOP'
     );
   }
+  const stops = await db.getAll(...sorted.map((entry) => db.collection(COLLECTIONS.STOPS).doc(entry.stopId)));
+  if (stops.some((stop) => !stop.exists)) {
+    throw new AppError('One or more assigned stops do not exist', 400, 'INVALID_ROUTE_STOP');
+  }
+  return sorted;
 }
 
 /**
@@ -66,17 +74,16 @@ function validateStopSequenceContinuity(
 router.get(
   '/',
   verifyFirebaseToken,
+  requireCatalogAccess,
   asyncHandler(async (req: Request, res: Response) => {
-    const routesSnap = await db
-      .collection(COLLECTIONS.ROUTES)
-      .where('status', 'in', ['active'])
-      .get();
+    const registry = db.collection(COLLECTIONS.ROUTES);
+    const routesSnap = await (isAdminCatalog(req) ? registry : registry.where('status', '==', 'active')).get();
 
     const routes: RouteSummary[] = [];
     routesSnap.forEach((doc) => {
       const data = doc.data() as Route;
       routes.push({
-        routeId: data.routeId,
+        routeId: doc.id,
         routeCode: data.routeCode,
         routeName: data.routeName,
         direction: data.direction,
@@ -121,7 +128,7 @@ router.post(
     const validatedData = createRouteSchema.parse(req.body);
 
     // Validate sequence continuity
-    validateStopSequenceContinuity(
+    const stopSequence = await validateStopSequenceContinuity(
       validatedData.stopSequence,
       validatedData.originStopId,
       validatedData.destinationStopId
@@ -142,7 +149,7 @@ router.post(
       );
     }
 
-    const routeId = uuidv4();
+    const routeId = randomUUID();
     const now = new Date().toISOString();
 
     const newRoute: Route = {
@@ -152,7 +159,7 @@ router.post(
   direction: validatedData.direction,
   originStopId: validatedData.originStopId,
   destinationStopId: validatedData.destinationStopId,
-  stopSequence: validatedData.stopSequence,
+  stopSequence,
   operatingDays: validatedData.operatingDays,
   status: validatedData.status,
 
@@ -218,12 +225,20 @@ router.patch(
 
     const beforeData = routeSnap.data() as Route;
 
-    // Validate sequence continuity if updated
-    if (validatedData.stopSequence) {
-      validateStopSequenceContinuity(
-        validatedData.stopSequence,
-        validatedData.originStopId || beforeData.originStopId,
-        validatedData.destinationStopId || beforeData.destinationStopId
+    const { stopSequence: requestedStops, ...routeFields } = validatedData;
+    let stopSequence: StopSequenceEntry[] | undefined;
+    if (requestedStops || routeFields.originStopId !== undefined || routeFields.destinationStopId !== undefined) {
+      const previous = new Map((beforeData.stopSequence ?? []).map((entry) => [entry.stopId, entry]));
+      const merged = requestedStops?.map((entry) => ({
+        isPickup: true,
+        isDropoff: true,
+        ...previous.get(entry.stopId),
+        ...entry,
+      })) ?? beforeData.stopSequence ?? [];
+      stopSequence = await validateStopSequenceContinuity(
+        merged,
+        routeFields.originStopId ?? beforeData.originStopId,
+        routeFields.destinationStopId ?? beforeData.destinationStopId
       );
     }
 
@@ -248,7 +263,8 @@ router.patch(
     }
 
     const updates: Partial<Route> = {
-      ...validatedData,
+      ...routeFields,
+      ...(stopSequence ? { stopSequence } : {}),
       ...(validatedData.routeCode ? { routeCode: validatedData.routeCode.toUpperCase() } : {}),
       updatedAt: new Date().toISOString(),
     };

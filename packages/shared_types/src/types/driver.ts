@@ -2,6 +2,7 @@ export type DriverStatus = 'active' | 'inactive' | 'on_leave' | 'suspended';
 
 export interface Driver {
   driverId: string;
+  authUid?: string;
   name: string;
   phone: string;
   email?: string;
